@@ -35,6 +35,7 @@ import android.text.TextUtils;
 import android.util.Log;
 import android.util.Pair;
 import android.util.SparseArray;
+import android.view.View;
 
 import androidx.annotation.RequiresApi;
 import androidx.core.graphics.ColorUtils;
@@ -42,6 +43,7 @@ import androidx.core.graphics.ColorUtils;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.telegram.DispatchQueuePriority;
+import org.telegram.custom.download.DownloadTrafficAudit;
 import org.telegram.messenger.secretmedia.EncryptedFileInputStream;
 import org.telegram.messenger.utils.BitmapsCache;
 import org.telegram.tgnet.ConnectionsManager;
@@ -228,6 +230,10 @@ public class ImageLoader {
         private boolean canRetry = true;
         private long lastProgressTime;
         private int currentAccount;
+        private volatile boolean pausedForVideo;
+        private volatile URLConnection httpConnection;
+        private boolean countedAsRunning;
+        private volatile boolean cancelledByUser;
 
         public HttpFileTask(String url, File tempFile, String ext, int currentAccount) {
             this.url = url;
@@ -251,13 +257,21 @@ public class ImageLoader {
             InputStream httpConnectionStream = null;
             boolean done = false;
 
-            URLConnection httpConnection = null;
             try {
+                if (isCancelled() || pausedForVideo || !FileLoader.isBackgroundDownloadAllowed()) {
+                    pausedForVideo = true;
+                    return false;
+                }
                 URL downloadUrl = new URL(url);
                 httpConnection = downloadUrl.openConnection();
                 httpConnection.addRequestProperty("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 10_0 like Mac OS X) AppleWebKit/602.1.38 (KHTML, like Gecko) Version/10.0 Mobile/14A5297c Safari/602.1");
                 httpConnection.setConnectTimeout(5000);
                 httpConnection.setReadTimeout(5000);
+                if (isCancelled() || pausedForVideo || !FileLoader.isBackgroundDownloadAllowed()) {
+                    pausedForVideo = true;
+                    disconnectPlaybackBackgroundConnection(httpConnection);
+                    return false;
+                }
                 if (httpConnection instanceof HttpURLConnection) {
                     HttpURLConnection httpURLConnection = (HttpURLConnection) httpConnection;
                     httpURLConnection.setInstanceFollowRedirects(true);
@@ -266,10 +280,16 @@ public class ImageLoader {
                         String newUrl = httpURLConnection.getHeaderField("Location");
                         String cookies = httpURLConnection.getHeaderField("Set-Cookie");
                         downloadUrl = new URL(newUrl);
+                        httpURLConnection.disconnect();
                         httpConnection = downloadUrl.openConnection();
                         httpConnection.setRequestProperty("Cookie", cookies);
                         httpConnection.addRequestProperty("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 10_0 like Mac OS X) AppleWebKit/602.1.38 (KHTML, like Gecko) Version/10.0 Mobile/14A5297c Safari/602.1");
                     }
+                }
+                if (isCancelled() || pausedForVideo || !FileLoader.isBackgroundDownloadAllowed()) {
+                    pausedForVideo = true;
+                    disconnectPlaybackBackgroundConnection(httpConnection);
+                    return false;
                 }
                 httpConnection.connect();
                 httpConnectionStream = httpConnection.getInputStream();
@@ -292,7 +312,7 @@ public class ImageLoader {
                 FileLog.e(e);
             }
 
-            if (canRetry) {
+            if (canRetry && !pausedForVideo) {
                 try {
                     if (httpConnection instanceof HttpURLConnection) {
                         int code = ((HttpURLConnection) httpConnection).getResponseCode();
@@ -325,12 +345,13 @@ public class ImageLoader {
                         byte[] data = new byte[1024 * 32];
                         int totalLoaded = 0;
                         while (true) {
-                            if (isCancelled()) {
+                            if (isCancelled() || pausedForVideo) {
                                 break;
                             }
                             try {
                                 int read = httpConnectionStream.read(data);
                                 if (read > 0) {
+                                    DownloadTrafficAudit.onHttpBytes(read, false, FileLoader.isBackgroundDownloadAllowed());
                                     fileOutputStream.write(data, 0, read);
                                     totalLoaded += read;
                                     if (fileSize > 0) {
@@ -355,35 +376,36 @@ public class ImageLoader {
                     }
                 }
 
-                try {
-                    if (fileOutputStream != null) {
-                        fileOutputStream.close();
-                        fileOutputStream = null;
-                    }
-                } catch (Throwable e) {
-                    FileLog.e(e);
-                }
-
-                try {
-                    if (httpConnectionStream != null) {
-                        httpConnectionStream.close();
-                    }
-                } catch (Throwable e) {
-                    FileLog.e(e);
-                }
             }
 
+            try {
+                if (fileOutputStream != null) {
+                    fileOutputStream.close();
+                    fileOutputStream = null;
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+
+            try {
+                if (httpConnectionStream != null) {
+                    httpConnectionStream.close();
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+            disconnectPlaybackBackgroundConnection(httpConnection);
             return done;
         }
 
         @Override
         protected void onPostExecute(Boolean result) {
-            runHttpFileLoadTasks(this, result ? 2 : 1);
+            runHttpFileLoadTasks(this, cancelledByUser ? 4 : result ? 2 : pausedForVideo ? 3 : 1);
         }
 
         @Override
         protected void onCancelled() {
-            runHttpFileLoadTasks(this, 2);
+            runHttpFileLoadTasks(this, 4);
         }
     }
 
@@ -391,9 +413,12 @@ public class ImageLoader {
 
         private CacheImage cacheImage;
         private boolean canRetry = true;
-        private HttpURLConnection httpConnection;
+        private volatile HttpURLConnection httpConnection;
+        private volatile boolean pausedForVideo;
 
         private boolean small;
+        private boolean countedAsRunning;
+        private volatile boolean cancelledByUser;
 
         public ArtworkLoadTask(CacheImage cacheImage) {
             this.cacheImage = cacheImage;
@@ -402,6 +427,10 @@ public class ImageLoader {
         }
 
         protected String doInBackground(Void... voids) {
+            if (pausedForVideo || !isImageDownloadAllowed(cacheImage)) {
+                pausedForVideo = true;
+                return null;
+            }
             ByteArrayOutputStream outbuf = null;
             InputStream httpConnectionStream = null;
             try {
@@ -411,6 +440,10 @@ public class ImageLoader {
                 //httpConnection.addRequestProperty("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 10_0 like Mac OS X) AppleWebKit/602.1.38 (KHTML, like Gecko) Version/10.0 Mobile/14A5297c Safari/602.1");
                 httpConnection.setConnectTimeout(5000);
                 httpConnection.setReadTimeout(5000);
+                if (isCancelled() || pausedForVideo || !isImageDownloadAllowed(cacheImage)) {
+                    pausedForVideo = true;
+                    return null;
+                }
                 httpConnection.connect();
                 try {
                     if (httpConnection != null) {
@@ -428,11 +461,12 @@ public class ImageLoader {
 
                 byte[] data = new byte[1024 * 32];
                 while (true) {
-                    if (isCancelled()) {
+                    if (isCancelled() || pausedForVideo) {
                         break;
                     }
                     int read = httpConnectionStream.read(data);
                     if (read > 0) {
+                        DownloadTrafficAudit.onHttpBytes(read, FileLoader.isVisibleCoverDownload(cacheImage), isImageDownloadAllowed(cacheImage));
                         outbuf.write(data, 0, read);
                     } else if (read == -1) {
                         break;
@@ -495,25 +529,39 @@ public class ImageLoader {
 
         @Override
         protected void onPostExecute(final String result) {
+            if (cancelledByUser) {
+                imageLoadQueue.postRunnable(() -> finishArtworkTask(this));
+                return;
+            }
             if (result != null) {
                 imageLoadQueue.postRunnable(() -> {
+                    if (cancelledByUser || cacheImage.artworkTask != this) return;
                     cacheImage.httpTask = new HttpImageTask(cacheImage, 0, result);
                     httpTasks.add(cacheImage.httpTask);
                     runHttpTasks(false);
                 });
-            } else if (canRetry) {
-                artworkLoadError(cacheImage.url);
+            } else if (canRetry || pausedForVideo) {
+                artworkLoadError(cacheImage.url, this);
+            } else {
+                imageLoadQueue.postRunnable(() -> {
+                    if (cacheImage.artworkTask == this && imageLoadingByUrl.get(cacheImage.url) == cacheImage) {
+                        cacheImage.setImageAndClear(null, null);
+                    }
+                });
             }
-            imageLoadQueue.postRunnable(() -> runArtworkTasks(true));
+            imageLoadQueue.postRunnable(() -> finishArtworkTask(this));
         }
 
         @Override
         protected void onCancelled() {
-            imageLoadQueue.postRunnable(() -> runArtworkTasks(true));
+            imageLoadQueue.postRunnable(() -> finishArtworkTask(this));
         }
     }
 
     private class HttpImageTask extends AsyncTask<Void, Void, Boolean> {
+
+        private boolean countedAsRunning;
+        private volatile boolean cancelledByUser;
 
         private CacheImage cacheImage;
         private RandomAccessFile fileOutputStream;
@@ -521,14 +569,15 @@ public class ImageLoader {
         private long lastProgressTime;
         private boolean canRetry = true;
         private String overrideUrl;
-        private HttpURLConnection httpConnection;
+        private volatile HttpURLConnection httpConnection;
+        private volatile boolean pausedForVideo;
 
         public HttpImageTask(CacheImage cacheImage, long size) {
             this.cacheImage = cacheImage;
             imageSize = size;
         }
 
-        public HttpImageTask(CacheImage cacheImage, int size, String url) {
+        public HttpImageTask(CacheImage cacheImage, long size, String url) {
             this.cacheImage = cacheImage;
             imageSize = size;
             overrideUrl = url;
@@ -546,6 +595,10 @@ public class ImageLoader {
         }
 
         protected Boolean doInBackground(Void... voids) {
+            if (pausedForVideo || !isImageDownloadAllowed(cacheImage)) {
+                pausedForVideo = true;
+                return false;
+            }
             InputStream httpConnectionStream = null;
             boolean done = false;
 
@@ -574,10 +627,12 @@ public class ImageLoader {
                     httpConnection.setConnectTimeout(5000);
                     httpConnection.setReadTimeout(5000);
                     httpConnection.setInstanceFollowRedirects(true);
-                    if (!isCancelled()) {
+                    if (!isCancelled() && !pausedForVideo && isImageDownloadAllowed(cacheImage)) {
                         httpConnection.connect();
                         httpConnectionStream = httpConnection.getInputStream();
                         fileOutputStream = new RandomAccessFile(cacheImage.tempFilePath, "rws");
+                    } else if (!isImageDownloadAllowed(cacheImage)) {
+                        pausedForVideo = true;
                     }
                 } catch (Throwable e) {
                     boolean sentLogs = true;
@@ -604,7 +659,7 @@ public class ImageLoader {
                 }
             }
 
-            if (!isCancelled()) {
+            if (!isCancelled() && !pausedForVideo) {
                 try {
                     if (httpConnection != null) {
                         int code = httpConnection.getResponseCode();
@@ -637,12 +692,13 @@ public class ImageLoader {
                         byte[] data = new byte[1024 * 8];
                         int totalLoaded = 0;
                         while (true) {
-                            if (isCancelled()) {
+                            if (isCancelled() || pausedForVideo) {
                                 break;
                             }
                             try {
                                 int read = httpConnectionStream.read(data);
                                 if (read > 0) {
+                                    DownloadTrafficAudit.onHttpBytes(read, FileLoader.isVisibleCoverDownload(cacheImage), isImageDownloadAllowed(cacheImage));
                                     totalLoaded += read;
                                     fileOutputStream.write(data, 0, read);
                                     if (imageSize != 0) {
@@ -704,10 +760,24 @@ public class ImageLoader {
 
         @Override
         protected void onPostExecute(final Boolean result) {
+            if (cancelledByUser) {
+                imageLoadQueue.postRunnable(() -> finishHttpTask(this));
+                return;
+            }
+            if (!result && pausedForVideo) {
+                imageLoadQueue.postRunnable(() -> {
+                    if (cacheImage.httpTask == this && imageLoadingByUrl.get(cacheImage.url) == cacheImage) {
+                        cacheImage.httpTask = new HttpImageTask(cacheImage, imageSize, overrideUrl);
+                        httpTasks.add(cacheImage.httpTask);
+                    }
+                    finishHttpTask(this);
+                });
+                return;
+            }
             if (result || !canRetry) {
                 fileDidLoaded(cacheImage.url, cacheImage.finalFilePath, FileLoader.MEDIA_DIR_IMAGE);
             } else {
-                httpFileLoadError(cacheImage.url);
+                httpFileLoadError(cacheImage.url, this);
             }
             Utilities.stageQueue.postRunnable(() -> {
                 fileProgresses.remove(cacheImage.url);
@@ -719,12 +789,12 @@ public class ImageLoader {
                     }
                 });
             });
-            imageLoadQueue.postRunnable(() -> runHttpTasks(true), cacheImage.priority);
+            imageLoadQueue.postRunnable(() -> finishHttpTask(this), cacheImage.priority);
         }
 
         @Override
         protected void onCancelled() {
-            imageLoadQueue.postRunnable(() -> runHttpTasks(true), cacheImage.priority);
+            imageLoadQueue.postRunnable(() -> finishHttpTask(this), cacheImage.priority);
             Utilities.stageQueue.postRunnable(() -> {
                 fileProgresses.remove(cacheImage.url);
                 AndroidUtilities.runOnUIThread(() -> NotificationCenter.getInstance(cacheImage.currentAccount).postNotificationName(NotificationCenter.fileLoadFailed, cacheImage.url, 1));
@@ -1901,6 +1971,37 @@ public class ImageLoader {
         protected ArtworkLoadTask artworkTask;
         protected HttpImageTask httpTask;
         protected CacheOutTask cacheTask;
+        private boolean networkLoading;
+
+        private void updateVisibleCoverDownload() {
+            boolean visible = false;
+            for (ImageReceiver receiver : imageReceiverArray) {
+                if (isCoverReceiverInPriorityWindow(receiver)) {
+                    visible = true;
+                    break;
+                }
+            }
+            // Full documents and autoplay streams are never cover requests:
+            // admitting video here would make it block itself.
+            boolean cover = imageLocation != null && type != ImageReceiver.TYPE_MEDIA &&
+                    (imageLocation.document == null || imageLocation.location != null);
+            String file = url;
+            if (imageLocation != null) {
+                if (imageLocation.location != null) {
+                    file = FileLoader.getAttachFileName(imageLocation.location, ext);
+                } else if (imageLocation.document != null) {
+                    file = FileLoader.getAttachFileName(imageLocation.document);
+                } else if (imageLocation.webFile != null) {
+                    file = FileLoader.getAttachFileName(imageLocation.webFile);
+                }
+            }
+            FileLoader.setVisibleCoverDownload(this, currentAccount, file, networkLoading && cover && visible);
+        }
+
+        private void finishNetworkLoading() {
+            networkLoading = false;
+            FileLoader.setVisibleCoverDownload(this, currentAccount, null, false);
+        }
 
         protected ArrayList<ImageReceiver> imageReceiverArray = new ArrayList<>();
         protected ArrayList<Integer> imageReceiverGuidsArray = new ArrayList<>();
@@ -1912,6 +2013,7 @@ public class ImageLoader {
             int index = imageReceiverArray.indexOf(imageReceiver);
             if (index >= 0 && Objects.equals(imageReceiverArray.get(index).getImageKey(), key)) {
                 imageReceiverGuidsArray.set(index, guid);
+                changePriority(imageReceiver.getFileLoadingPriority());
                 return;
             }
             imageReceiverArray.add(imageReceiver);
@@ -1920,6 +2022,7 @@ public class ImageLoader {
             filters.add(filter);
             types.add(type);
             imageLoadingByTag.put(imageReceiver.getTag(type), this);
+            changePriority(imageReceiver.getFileLoadingPriority());
         }
 
         public void replaceImageReceiver(ImageReceiver imageReceiver, String key, String filter, int type, int guid) {
@@ -1968,7 +2071,12 @@ public class ImageLoader {
                         if (imageLocation.location != null) {
                             FileLoader.getInstance(currentAccount).cancelLoadFile(imageLocation.location, ext);
                         } else if (imageLocation.document != null) {
-                            FileLoader.getInstance(currentAccount).cancelLoadFile(imageLocation.document);
+                            boolean keepDownload = FileLoader.isCurrentVideoDownload(currentAccount, FileLoader.getAttachFileName(imageLocation.document)) ||
+                                    FileLoader.isRetainedDownloadTarget(currentAccount, FileLoader.getAttachFileName(imageLocation.document)) ||
+                                    parentObject instanceof MessageObject && ((MessageObject) parentObject).putInDownloadsStore;
+                            if (!keepDownload) {
+                                FileLoader.getInstance(currentAccount).cancelLoadFile(imageLocation.document);
+                            }
                         } else if (imageLocation.secureDocument != null) {
                             FileLoader.getInstance(currentAccount).cancelLoadFile(imageLocation.secureDocument);
                         } else if (imageLocation.webFile != null) {
@@ -1996,6 +2104,7 @@ public class ImageLoader {
                     artworkTask.cancel(true);
                     artworkTask = null;
                 }
+                finishNetworkLoading();
                 if (url != null) {
                     imageLoadingByUrl.remove(url);
                 }
@@ -2005,10 +2114,24 @@ public class ImageLoader {
                 if (key != null) {
                     imageLoadingByKeys.remove(key);
                 }
+            } else {
+                changePriority(FileLoader.PRIORITY_LOW);
             }
         }
 
         void changePriority(int newFileLoaderPriority) {
+            updateVisibleCoverDownload();
+            // Shared images use their most important remaining consumer.
+            for (ImageReceiver receiver : imageReceiverArray) {
+                newFileLoaderPriority = Math.max(newFileLoaderPriority, receiver.getFileLoadingPriority());
+            }
+            int decodePriority = getImageTaskPriority(newFileLoaderPriority);
+            if (priority != decodePriority) {
+                priority = decodePriority;
+                if (cacheTask != null && type != ImageReceiver.TYPE_THUMB) {
+                    runningTask = cacheOutQueue.changePriority(runningTask, cacheTask, priority);
+                }
+            }
             if (imageLocation != null) {
                 TLRPC.Document document = null;
                 SecureDocument secureDocument = null;
@@ -2030,6 +2153,7 @@ public class ImageLoader {
         }
 
         public void setImageAndClear(final Drawable image, String decrementKey) {
+            finishNetworkLoading();
             if (image != null) {
                 final ArrayList<ImageReceiver> finalImageReceiverArray = new ArrayList<>(imageReceiverArray);
                 final ArrayList<Integer> finalImageReceiverGuidsArray = new ArrayList<>(imageReceiverGuidsArray);
@@ -2083,6 +2207,151 @@ public class ImageLoader {
     }
 
     private static volatile ImageLoader Instance = null;
+
+    private static void disconnectPlaybackBackgroundConnection(URLConnection connection) {
+        if (connection instanceof HttpURLConnection) {
+            try {
+                ((HttpURLConnection) connection).disconnect();
+            } catch (Throwable ignore) {
+            }
+        }
+    }
+
+    private static final class PriorityCoverWindow {
+        final Object owner, token;
+        PriorityCoverWindow(Object owner, Object token) { this.owner = owner; this.token = token; }
+    }
+    private static volatile PriorityCoverWindow priorityCoverWindow;
+
+    /** UI thread captures the window; background image work never traverses the View tree. */
+    public static void setPriorityCoverWindow(Object owner, View root) {
+        PriorityCoverWindow old = priorityCoverWindow;
+        if (root == null) {
+            if (old == null || old.owner != owner) return;
+            priorityCoverWindow = null;
+        } else {
+            Object token = root.getWindowToken();
+            if (token == null || old != null && old.owner == owner && old.token == token) return;
+            priorityCoverWindow = new PriorityCoverWindow(owner, token);
+        }
+        ImageLoader loader = Instance;
+        if (loader != null) loader.imageLoadQueue.postRunnable(() -> {
+            for (CacheImage image : loader.imageLoadingByUrl.values()) image.updateVisibleCoverDownload();
+        });
+    }
+
+    private static boolean isCoverReceiverInPriorityWindow(ImageReceiver receiver) {
+        PriorityCoverWindow scope = priorityCoverWindow;
+        return receiver.isVisibleMessageCover() && (scope == null || receiver.getVisibleMessageCoverWindowToken() == scope.token);
+    }
+
+    public static void onMessageCoverVisibilityChanged(ImageReceiver receiver) {
+        ImageLoader loader = Instance;
+        if (loader == null) return;
+        int imageTag = receiver.getTag(ImageReceiver.TYPE_IMAGE);
+        int thumbTag = receiver.getTag(ImageReceiver.TYPE_THUMB);
+        int mediaTag = receiver.getTag(ImageReceiver.TYPE_MEDIA);
+        loader.imageLoadQueue.postRunnable(() -> {
+            CacheImage image = loader.imageLoadingByTag.get(imageTag);
+            if (image != null) image.updateVisibleCoverDownload();
+            image = loader.imageLoadingByTag.get(thumbTag);
+            if (image != null) image.updateVisibleCoverDownload();
+            image = loader.imageLoadingByTag.get(mediaTag);
+            if (image != null) image.updateVisibleCoverDownload();
+        });
+    }
+
+    private static boolean isImageDownloadAllowed(CacheImage image) {
+        return FileLoader.isVisibleCoverDownload(image) || FileLoader.isBackgroundDownloadAllowed();
+    }
+
+    /** Cancel HTTP and image-load registrations before FileLoader takes its snapshot. */
+    public static void cancelAllDownloadTasks(int protectedAccount, String protectedFileName, Utilities.Callback<Integer> onComplete) {
+        ImageLoader loader = Instance;
+        if (loader == null) {
+            onComplete.run(0);
+            return;
+        }
+        AndroidUtilities.runOnUIThread(() -> {
+            java.util.HashSet<String> cancelled = new java.util.HashSet<>();
+            ArrayList<HttpFileTask> files = new ArrayList<>(loader.httpFileLoadTasksByKeys.values());
+            loader.httpFileLoadTasksByKeys.clear();
+            loader.httpFileLoadTasks.clear();
+            for (Runnable retry : loader.retryHttpsTasks.values()) AndroidUtilities.cancelRunOnUIThread(retry);
+            loader.retryHttpsTasks.clear();
+            for (HttpFileTask task : files) {
+                if (!task.isCancelled() && task.getStatus() != AsyncTask.Status.FINISHED) cancelled.add(task.url);
+                DownloadTrafficAudit.event("cancel_http_file", task.currentAccount, "http:" + Integer.toHexString(task.url.hashCode()), "status=" + task.getStatus());
+                task.cancelledByUser = true;
+                task.cancel(true);
+                disconnectPlaybackBackgroundConnection(task.httpConnection);
+            }
+            loader.imageLoadQueue.postRunnable(() -> {
+                // Clear pending queues first, so running task callbacks cannot fill the gaps.
+                loader.httpTasks.clear();
+                loader.artworkTasks.clear();
+                for (CacheImage image : new ArrayList<>(loader.imageLoadingByUrl.values())) {
+                    if (image.currentAccount == protectedAccount && protectedFileName != null && protectedFileName.equals(image.url)
+                            || FileLoader.isCurrentVideoDownload(image.currentAccount, image.url)) continue;
+                    HttpImageTask http = image.httpTask;
+                    ArtworkLoadTask artwork = image.artworkTask;
+                    image.httpTask = null;
+                    image.artworkTask = null;
+                    if (http != null) {
+                        DownloadTrafficAudit.event("cancel_http_image", image.currentAccount, image.url, "status=" + http.getStatus());
+                        if (!http.isCancelled() && http.getStatus() != AsyncTask.Status.FINISHED) cancelled.add(image.url);
+                        http.cancelledByUser = true;
+                        http.cancel(true);
+                        disconnectPlaybackBackgroundConnection(http.httpConnection);
+                    }
+                    if (artwork != null) {
+                        DownloadTrafficAudit.event("cancel_artwork", image.currentAccount, image.url, "status=" + artwork.getStatus());
+                        if (!artwork.isCancelled() && artwork.getStatus() != AsyncTask.Status.FINISHED) cancelled.add(image.url);
+                        artwork.cancelledByUser = true;
+                        artwork.cancel(true);
+                        disconnectPlaybackBackgroundConnection(artwork.httpConnection);
+                    }
+                    image.setImageAndClear(null, null);
+                }
+                AndroidUtilities.runOnUIThread(() -> onComplete.run(cancelled.size()));
+            });
+        });
+    }
+
+    public static void onVideoPlaybackDownloadChanged() {
+        ImageLoader loader = Instance;
+        if (loader == null) {
+            return;
+        }
+        loader.imageLoadQueue.postRunnable(() -> {
+            for (CacheImage image : loader.imageLoadingByUrl.values()) {
+                if (!isImageDownloadAllowed(image)) {
+                    if (image.httpTask != null && image.httpTask.getStatus() == AsyncTask.Status.RUNNING) {
+                        image.httpTask.pausedForVideo = true;
+                        disconnectPlaybackBackgroundConnection(image.httpTask.httpConnection);
+                    }
+                    if (image.artworkTask != null && image.artworkTask.getStatus() == AsyncTask.Status.RUNNING) {
+                        image.artworkTask.pausedForVideo = true;
+                        disconnectPlaybackBackgroundConnection(image.artworkTask.httpConnection);
+                    }
+                }
+            }
+            loader.runHttpTasks(false);
+            loader.runArtworkTasks(false);
+        });
+        AndroidUtilities.runOnUIThread(() -> {
+            if (!FileLoader.isBackgroundDownloadAllowed()) {
+                for (HttpFileTask task : loader.httpFileLoadTasksByKeys.values()) {
+                    if (task.getStatus() == AsyncTask.Status.RUNNING) {
+                        task.pausedForVideo = true;
+                        disconnectPlaybackBackgroundConnection(task.httpConnection);
+                    }
+                }
+            } else {
+                loader.runHttpFileLoadTasks(null, 0);
+            }
+        });
+    }
 
     public static ImageLoader getInstance() {
         ImageLoader localInstance = Instance;
@@ -2288,6 +2557,7 @@ public class ImageLoader {
                             if (img == null) {
                                 return;
                             }
+                            img.finishNetworkLoading();
                             imageLoadingByUrl.remove(location);
                             ArrayList<CacheOutTask> tasks = new ArrayList<>();
                             for (int a = 0; a < img.imageReceiverArray.size(); a++) {
@@ -2324,7 +2594,7 @@ public class ImageLoader {
                                 if (task.cacheImage.type == ImageReceiver.TYPE_THUMB) {
                                     cacheThumbOutQueue.postRunnable(task);
                                 } else {
-                                    cacheOutQueue.postRunnable(task, task.cacheImage.priority);
+                                    task.cacheImage.runningTask = cacheOutQueue.postRunnable(task, task.cacheImage.priority);
                                 }
                             }
                         });
@@ -2832,6 +3102,13 @@ public class ImageLoader {
         }
     }
 
+    private static int getImageTaskPriority(int fileLoadingPriority) {
+        if (fileLoadingPriority >= FileLoader.PRIORITY_HIGH) {
+            return 2;
+        }
+        return fileLoadingPriority == FileLoader.PRIORITY_LOW ? 0 : 1;
+    }
+
     public void changeFileLoadingPriorityForImageReceiver(ImageReceiver imageReceiver) {
         if (imageReceiver == null) {
             return;
@@ -3143,7 +3420,7 @@ public class ImageLoader {
                 if (thumb != 2) {
                     boolean isEncrypted = imageLocation.isEncrypted();
                     CacheImage img = new CacheImage();
-                    img.priority = imageReceiver.getFileLoadingPriority() == FileLoader.PRIORITY_LOW ? 0 : 1;
+                    img.priority = getImageTaskPriority(imageReceiver.getFileLoadingPriority());
                     if (!currentKeyQuality) {
                         if (imageLocation.imageType == FileLoader.IMAGE_TYPE_ANIMATION || MessageObject.isGifDocument(imageLocation.webFile) || MessageObject.isGifDocument(imageLocation.document) || MessageObject.isRoundVideoDocument(imageLocation.document) || MessageObject.isVideoSticker(imageLocation.document)) {
                             img.imageType = FileLoader.IMAGE_TYPE_ANIMATION;
@@ -3279,12 +3556,15 @@ public class ImageLoader {
                         }
                     } else {
                         img.url = url;
+                        img.networkLoading = true;
+                        img.updateVisibleCoverDownload();
 
                         imageLoadingByUrl.put(url, img);
                         if (img.isPFrame) {
                             imageLoadingByUrlPframe.put(url, img);
                         }
                         if (imageLocation.path != null) {
+                            DownloadTrafficAudit.onRegistered(img.currentAccount, img.url, img.parentObject, "image_http");
                             String file = Utilities.MD5(imageLocation.path);
                             File cacheDir = FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE);
                             img.tempFilePath = new File(cacheDir, file + "_temp.jpg");
@@ -3708,10 +3988,10 @@ public class ImageLoader {
         return lottieMemCache != null && lottieMemCache.contains(key);
     }
 
-    private void httpFileLoadError(final String location) {
+    private void httpFileLoadError(final String location, final HttpImageTask source) {
         imageLoadQueue.postRunnable(() -> {
             CacheImage img = imageLoadingByUrl.get(location);
-            if (img == null) {
+            if (img == null || img.httpTask != source || source.cancelledByUser) {
                 return;
             }
             HttpImageTask oldTask = img.httpTask;
@@ -3723,10 +4003,10 @@ public class ImageLoader {
         });
     }
 
-    private void artworkLoadError(final String location) {
+    private void artworkLoadError(final String location, final ArtworkLoadTask source) {
         imageLoadQueue.postRunnable(() -> {
             CacheImage img = imageLoadingByUrl.get(location);
-            if (img == null) {
+            if (img == null || img.artworkTask != source || source.cancelledByUser) {
                 return;
             }
             ArtworkLoadTask oldTask = img.artworkTask;
@@ -3749,6 +4029,7 @@ public class ImageLoader {
             if (img == null) {
                 return;
             }
+            img.finishNetworkLoading();
             imageLoadingByUrl.remove(location);
             imageLoadingByUrlPframe.remove(location);
             ArrayList<CacheOutTask> tasks = new ArrayList<>();
@@ -3786,7 +4067,7 @@ public class ImageLoader {
                 if (task.cacheImage.type == ImageReceiver.TYPE_THUMB) {
                     cacheThumbOutQueue.postRunnable(task);
                 } else {
-                    cacheOutQueue.postRunnable(task, task.cacheImage.priority);
+                    task.cacheImage.runningTask = cacheOutQueue.postRunnable(task, task.cacheImage.priority);
                 }
             }
         });
@@ -3794,6 +4075,12 @@ public class ImageLoader {
 
     private void fileDidFailedLoad(final String location, int canceled) {
         if (canceled == 1) {
+            imageLoadQueue.postRunnable(() -> {
+                CacheImage img = imageLoadingByUrl.get(location);
+                if (img != null && FileLoader.isVisibleCoverDownload(img) && !FileLoader.getInstance(img.currentAccount).isLoadingFile(location)) {
+                    img.setImageAndClear(null, null);
+                }
+            });
             return;
         }
         imageLoadQueue.postRunnable(() -> {
@@ -3804,13 +4091,36 @@ public class ImageLoader {
         });
     }
 
+    private void finishHttpTask(HttpImageTask task) {
+        boolean counted = task.countedAsRunning;
+        task.countedAsRunning = false;
+        runHttpTasks(counted);
+    }
+
+    private void finishArtworkTask(ArtworkLoadTask task) {
+        boolean counted = task.countedAsRunning;
+        task.countedAsRunning = false;
+        runArtworkTasks(counted);
+    }
+
     private void runHttpTasks(boolean complete) {
         if (complete) {
             currentHttpTasksCount--;
         }
         while (currentHttpTasksCount < 4 && !httpTasks.isEmpty()) {
-            HttpImageTask task = httpTasks.poll();
+            HttpImageTask task = null;
+            for (HttpImageTask pending : httpTasks) {
+                if (isImageDownloadAllowed(pending.cacheImage)) {
+                    task = pending;
+                    break;
+                }
+            }
+            if (task == null) {
+                break;
+            }
+            httpTasks.remove(task);
             if (task != null) {
+                task.countedAsRunning = true;
                 task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, null, null, null);
                 currentHttpTasksCount++;
             }
@@ -3823,7 +4133,18 @@ public class ImageLoader {
         }
         while (currentArtworkTasksCount < 4 && !artworkTasks.isEmpty()) {
             try {
-                ArtworkLoadTask task = artworkTasks.poll();
+                ArtworkLoadTask task = null;
+                for (ArtworkLoadTask pending : artworkTasks) {
+                    if (isImageDownloadAllowed(pending.cacheImage)) {
+                        task = pending;
+                        break;
+                    }
+                }
+                if (task == null) {
+                    break;
+                }
+                artworkTasks.remove(task);
+                task.countedAsRunning = true;
                 task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, null, null, null);
                 currentArtworkTasksCount++;
             } catch (Throwable ignore) {
@@ -3853,6 +4174,7 @@ public class ImageLoader {
         File file = new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE), Utilities.MD5(url) + "_temp." + ext);
         file.delete();
 
+        DownloadTrafficAudit.onRegistered(currentAccount, "http:" + Integer.toHexString(url.hashCode()), null, "http_file");
         HttpFileTask task = new HttpFileTask(url, file, ext, currentAccount);
         httpFileLoadTasks.add(task);
         httpFileLoadTasksByKeys.put(url, task);
@@ -3875,16 +4197,31 @@ public class ImageLoader {
 
     private void runHttpFileLoadTasks(final HttpFileTask oldTask, final int reason) {
         AndroidUtilities.runOnUIThread(() -> {
-            if (oldTask != null) {
+            if (oldTask != null && oldTask.countedAsRunning) {
                 currentHttpFileLoadTasksCount--;
+                oldTask.countedAsRunning = false;
             }
             if (oldTask != null) {
-                if (reason == 1) {
+                if (reason == 4) {
+                    if (httpFileLoadTasksByKeys.get(oldTask.url) == oldTask) httpFileLoadTasksByKeys.remove(oldTask.url);
+                } else if (httpFileLoadTasksByKeys.get(oldTask.url) != oldTask) {
+                    // An old completion/retry must not replace a newer or cancelled task.
+                } else if (reason == 3) {
+                    // A playback pause is neither completion nor a user cancellation.
+                    if (httpFileLoadTasksByKeys.get(oldTask.url) == oldTask) {
+                        HttpFileTask newTask = new HttpFileTask(oldTask.url, oldTask.tempFile, oldTask.ext, oldTask.currentAccount);
+                        httpFileLoadTasksByKeys.put(oldTask.url, newTask);
+                        httpFileLoadTasks.add(newTask);
+                    }
+                } else if (reason == 1) {
                     if (oldTask.canRetry) {
                         final HttpFileTask newTask = new HttpFileTask(oldTask.url, oldTask.tempFile, oldTask.ext, oldTask.currentAccount);
+                        httpFileLoadTasksByKeys.put(oldTask.url, newTask);
                         Runnable runnable = () -> {
-                            httpFileLoadTasks.add(newTask);
-                            runHttpFileLoadTasks(null, 0);
+                            if (httpFileLoadTasksByKeys.get(oldTask.url) == newTask) {
+                                httpFileLoadTasks.add(newTask);
+                                runHttpFileLoadTasks(null, 0);
+                            }
                         };
                         retryHttpsTasks.put(oldTask.url, runnable);
                         AndroidUtilities.runOnUIThread(runnable, 1000);
@@ -3899,8 +4236,9 @@ public class ImageLoader {
                     NotificationCenter.getInstance(oldTask.currentAccount).postNotificationName(NotificationCenter.httpFileDidLoad, oldTask.url, result);
                 }
             }
-            while (currentHttpFileLoadTasksCount < 2 && !httpFileLoadTasks.isEmpty()) {
+            while (FileLoader.isBackgroundDownloadAllowed() && currentHttpFileLoadTasksCount < 2 && !httpFileLoadTasks.isEmpty()) {
                 HttpFileTask task = httpFileLoadTasks.poll();
+                task.countedAsRunning = true;
                 task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, null, null, null);
                 currentHttpFileLoadTasksCount++;
             }

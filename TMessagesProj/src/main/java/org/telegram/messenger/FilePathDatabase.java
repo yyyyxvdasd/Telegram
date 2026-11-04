@@ -499,25 +499,31 @@ public class FilePathDatabase {
 
     public boolean isLocallyCreated(String path) {
         CountDownLatch syncLatch = new CountDownLatch(1);
-        boolean[] res = new boolean[]{false};
+        // Preserve the file if its ownership cannot be determined safely.
+        boolean[] res = new boolean[]{true};
         postRunnable(() -> {
-            ensureDatabaseCreated();
+            SQLiteCursor cursor = null;
             try {
-                SQLiteCursor cursor = database.queryFinalized("SELECT flags FROM paths WHERE path = '" + path + "'");
-                if (cursor.next()) {
-                    res[0] = (cursor.intValue(0) & FLAG_LOCALLY_CREATED) != 0;
-                }
+                ensureDatabaseCreated();
+                cursor = database.queryFinalized("SELECT flags FROM paths WHERE path = ?", path);
+                res[0] = cursor.next() && (cursor.intValue(0) & FLAG_LOCALLY_CREATED) != 0;
             } catch (Exception e) {
                 FileLog.e(e);
             } finally {
-                syncLatch.countDown();
+                try {
+                    if (cursor != null) cursor.dispose();
+                } finally {
+                    syncLatch.countDown();
+                }
             }
         });
 
         try {
             syncLatch.await();
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             FileLog.e(e);
+            return true;
         }
         return res[0];
     }

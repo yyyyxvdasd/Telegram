@@ -115,12 +115,12 @@ public class SecretChatHelper extends BaseController {
                 for (int a = 0; a < pendingEncMessagesToDeleteCopy.size(); a++) {
                     MessageObject messageObject = getMessagesController().dialogMessagesByRandomIds.get(pendingEncMessagesToDeleteCopy.get(a));
                     if (messageObject != null) {
-                        messageObject.deleted = true;
+                        messageObject.messageOwner.deletionIntercepted = true;
                     }
                 }
             });
             ArrayList<Long> arr = new ArrayList<>(pendingEncMessagesToDelete);
-            getMessagesStorage().markMessagesAsDeletedByRandoms(arr);
+            getMessagesStorage().markMessagesDeletionInterceptedByRandoms(arr);
             pendingEncMessagesToDelete.clear();
         }
     }

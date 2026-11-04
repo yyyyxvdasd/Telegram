@@ -87,11 +87,14 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
     public final static int forwardItemId = 201;
     public final static int deleteItemId = 202;
     public final static int speedItemId = 203;
+    public final static int batchDeleteDownloadsItemId = 204;
+    private final static int downloadsSelectionMenuId = 205;
 
     private ActionBarMenuItem speedItem;
     private ActionBarMenuItem gotoItem;
     private ActionBarMenuItem forwardItem;
     private ActionBarMenuItem deleteItem;
+    private ActionBarMenuItem downloadsSelectionItem;
 
     private ActionBarMenu actionMode;
 
@@ -420,6 +423,10 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
             gotoItem = actionMode.addItemWithWidth(gotoItemId, R.drawable.msg_message, AndroidUtilities.dp(54), LocaleController.getString("AccDescrGoToMessage", R.string.AccDescrGoToMessage));
             forwardItem = actionMode.addItemWithWidth(forwardItemId, R.drawable.msg_forward, AndroidUtilities.dp(54), LocaleController.getString("Forward", R.string.Forward));
             deleteItem = actionMode.addItemWithWidth(deleteItemId, R.drawable.msg_delete, AndroidUtilities.dp(54), LocaleController.getString("Delete", R.string.Delete));
+            downloadsSelectionItem = actionMode.addItemWithWidth(downloadsSelectionMenuId, R.drawable.ic_ab_other, AndroidUtilities.dp(54), "下载多选操作");
+            downloadsSelectionItem.addSubItem(batchDeleteDownloadsItemId, R.drawable.msg_delete, "批量删除…");
+            downloadsSelectionItem.addSubItem(gotoItemId, R.drawable.msg_message, LocaleController.getString("AccDescrGoToMessage", R.string.AccDescrGoToMessage));
+            downloadsSelectionItem.setVisibility(View.GONE);
         }
         if (selectedMessagesCountTextView != null) {
             boolean isForumSearch = dialogsSearchAdapter != null && dialogsSearchAdapter.delegate != null && dialogsSearchAdapter.delegate.getSearchForumDialogId() != 0;
@@ -462,6 +469,73 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
                 }
             }
         }
+        updateDownloadSelectionMenu(getCurrentView() instanceof SearchDownloadsContainer);
+    }
+
+    private void updateDownloadSelectionMenu(boolean downloadsPage) {
+        if (downloadsSelectionItem != null) {
+            downloadsSelectionItem.setVisibility(isActionModeShowed && downloadsPage ? View.VISIBLE : View.GONE);
+            if (selectedFiles.size() == 1) downloadsSelectionItem.showSubItem(gotoItemId);
+            else downloadsSelectionItem.hideSubItem(gotoItemId);
+        }
+        if (gotoItem != null) {
+            gotoItem.setVisibility(isActionModeShowed && !downloadsPage && selectedFiles.size() == 1 ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void showBatchDeleteDownloads() {
+        if (!isActionModeShowed || !(getCurrentView() instanceof SearchDownloadsContainer)
+                || parent == null || parent.getParentActivity() == null) return;
+        CharSequence[] choices = {"100 项", "200 项", "300 项", "400 项", "500 项", "600 项", "700 项", "800 项"};
+        new AlertDialog.Builder(parent.getParentActivity())
+                .setTitle("批量删除数量")
+                .setItems(choices, (dialog, position) -> {
+                    if (position < 0 || position >= choices.length) return;
+                    dialog.dismiss();
+                    confirmDeleteDownloads(getBatchDeleteDownloads((position + 1) * 100));
+                })
+                .setNegativeButton(LocaleController.getString("Cancel", R.string.Cancel), null)
+                .show();
+    }
+
+    private ArrayList<MessageObject> getBatchDeleteDownloads(int count) {
+        ArrayList<MessageObject> result = new ArrayList<>();
+        if (!(getCurrentView() instanceof SearchDownloadsContainer)) return result;
+        int limit = Math.max(0, Math.min(800, count));
+        SearchDownloadsContainer downloads = (SearchDownloadsContainer) getCurrentView();
+        ArrayList<MessageObject> candidates = new ArrayList<>(downloads.currentLoadingFiles);
+        candidates.addAll(downloads.recentLoadingFiles);
+        HashMap<FilteredSearchView.MessageHashId, MessageObject> seen = new HashMap<>();
+        for (MessageObject message : candidates) {
+            if (result.size() >= limit) break;
+            if (message == null || message.getDocument() == null) continue;
+            FilteredSearchView.MessageHashId id = new FilteredSearchView.MessageHashId(message.getId(), message.getDialogId());
+            if (!seen.containsKey(id)) {
+                seen.put(id, message);
+                result.add(message);
+            }
+        }
+        return result;
+    }
+
+    private void confirmDeleteDownloads(ArrayList<MessageObject> messageObjects) {
+        if (parent == null || parent.getParentActivity() == null || messageObjects.isEmpty()) return;
+        AlertDialog.Builder builder = new AlertDialog.Builder(parent.getParentActivity());
+        builder.setTitle(LocaleController.formatPluralString("RemoveDocumentsTitle", messageObjects.size()));
+        SpannableStringBuilder message = new SpannableStringBuilder();
+        message.append(AndroidUtilities.replaceTags(LocaleController.formatPluralString("RemoveDocumentsMessage", messageObjects.size())))
+                .append("\n\n")
+                .append(LocaleController.getString("RemoveDocumentsAlertMessage", R.string.RemoveDocumentsAlertMessage));
+        builder.setMessage(message);
+        builder.setNegativeButton(LocaleController.getString("Cancel", R.string.Cancel), (dialog, which) -> dialog.dismiss());
+        builder.setPositiveButton(LocaleController.getString("Delete", R.string.Delete), (dialog, which) -> {
+            dialog.dismiss();
+            parent.getDownloadController().deleteRecentFiles(messageObjects);
+            hideActionMode();
+        });
+        AlertDialog dialog = builder.show();
+        TextView button = (TextView) dialog.getButton(DialogInterface.BUTTON_POSITIVE);
+        if (button != null) button.setTextColor(Theme.getColor(Theme.key_text_RedBold));
     }
 
     private boolean isSpeedItemVisible() {
@@ -477,33 +551,10 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
     }
 
     public void onActionBarItemClick(int id) {
-        if (id == deleteItemId) {
-            if (parent == null || parent.getParentActivity() == null) {
-                return;
-            }
-            ArrayList<MessageObject> messageObjects = new ArrayList<>(selectedFiles.values());
-            AlertDialog.Builder builder = new AlertDialog.Builder(parent.getParentActivity());
-            builder.setTitle(LocaleController.formatPluralString("RemoveDocumentsTitle", selectedFiles.size()));
-
-            SpannableStringBuilder spannableStringBuilder = new SpannableStringBuilder();
-            spannableStringBuilder
-                    .append(AndroidUtilities.replaceTags(LocaleController.formatPluralString("RemoveDocumentsMessage", selectedFiles.size())))
-                    .append("\n\n")
-                    .append(LocaleController.getString("RemoveDocumentsAlertMessage", R.string.RemoveDocumentsAlertMessage));
-
-            builder.setMessage(spannableStringBuilder);
-            builder.setNegativeButton(LocaleController.getString("Cancel", R.string.Cancel), (dialogInterface, i) -> dialogInterface.dismiss());
-            builder.setPositiveButton(LocaleController.getString("Delete", R.string.Delete), (dialogInterface, i) -> {
-                dialogInterface.dismiss();
-                parent.getDownloadController().deleteRecentFiles(messageObjects);
-                hideActionMode();
-            });
-            AlertDialog alertDialog = builder.show();
-            TextView button = (TextView) alertDialog.getButton(DialogInterface.BUTTON_POSITIVE);
-            if (button != null) {
-                button.setTextColor(Theme.getColor(Theme.key_text_RedBold));
-            }
-
+        if (id == batchDeleteDownloadsItemId) {
+            showBatchDeleteDownloads();
+        } else if (id == deleteItemId) {
+            confirmDeleteDownloads(new ArrayList<>(selectedFiles.values()));
         } else if (id == speedItemId) {
             if (!isSpeedItemVisible()) {
                 return;
@@ -616,7 +667,7 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
         } else {
             selectedMessagesCountTextView.setNumber(selectedFiles.size(), true);
             if (gotoItem != null) {
-                gotoItem.setVisibility(selectedFiles.size() == 1 ? View.VISIBLE : View.GONE);
+                gotoItem.setVisibility(!(getCurrentView() instanceof SearchDownloadsContainer) && selectedFiles.size() == 1 ? View.VISIBLE : View.GONE);
             }
             if (speedItem != null) {
                 boolean visible = isSpeedItemVisible();
@@ -651,6 +702,7 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
                 deleteItem.setVisibility(canShowDelete ? View.VISIBLE : View.GONE);
             }
         }
+        updateDownloadSelectionMenu(getCurrentView() instanceof SearchDownloadsContainer);
         if (view instanceof SharedDocumentCell) {
             ((SharedDocumentCell) view).setChecked(selectedFiles.containsKey(hashId), true);
         } else if (view instanceof SharedPhotoVideoCell) {
@@ -699,6 +751,7 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
             dialogsSearchAdapter.setFiltersDelegate(null, false);
             noMediaFiltersSearchView.setDelegate(null, false);
         }
+        updateDownloadSelectionMenu(currentPage instanceof SearchDownloadsContainer);
     }
 
     public void getThemeDescriptions(ArrayList<ThemeDescription> arrayList) {
@@ -852,9 +905,7 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
                     selectedFiles.remove(toRemove.get(a));
                 }
                 selectedMessagesCountTextView.setNumber(selectedFiles.size(), true);
-                if (gotoItem != null) {
-                    gotoItem.setVisibility(selectedFiles.size() == 1 ? View.VISIBLE : View.GONE);
-                }
+                updateDownloadSelectionMenu(getCurrentView() instanceof SearchDownloadsContainer);
             }
         }
     }

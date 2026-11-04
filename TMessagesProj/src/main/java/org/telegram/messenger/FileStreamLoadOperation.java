@@ -23,6 +23,7 @@ import org.telegram.tgnet.TLRPC;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.RandomAccessFile;
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
@@ -38,9 +39,10 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
 
     private Uri uri;
     private long bytesRemaining;
-    private boolean opened;
+    private volatile boolean opened;
     private long currentOffset;
-    private CountDownLatch countDownLatch;
+    private volatile int openGeneration;
+    private volatile CountDownLatch countDownLatch;
     private RandomAccessFile file;
     private TLRPC.Document document;
     private Object parentObject;
@@ -74,6 +76,7 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
 
     @Override
     public long open(DataSpec dataSpec) throws IOException {
+        openGeneration++;
         uri = dataSpec.uri;
         transferInitializing(dataSpec);
         currentAccount = Utilities.parseInt(uri.getQueryParameter("account"));
@@ -85,6 +88,13 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
         document.dc_id = Utilities.parseInt(uri.getQueryParameter("dc"));
         document.mime_type = uri.getQueryParameter("mime");
         document.file_reference = Utilities.hexToBytes(uri.getQueryParameter("reference"));
+        // A seek/retry can reopen the same URI after its reference was refreshed.
+        if (parentObject instanceof MessageObject) {
+            TLRPC.Document currentDocument = ((MessageObject) parentObject).getDocument();
+            if (currentDocument != null && currentDocument.id == document.id && currentDocument.file_reference != null) {
+                document.file_reference = currentDocument.file_reference;
+            }
+        }
         TLRPC.TL_documentAttributeFilename filename = new TLRPC.TL_documentAttributeFilename();
         filename.file_name = uri.getQueryParameter("name");
         document.attributes.add(filename);
@@ -93,8 +103,12 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
         } else if (document.mime_type.startsWith("audio")) {
             document.attributes.add(new TLRPC.TL_documentAttributeAudio());
         }
+        if (dataSpec.customData instanceof Long) {
+            FileLoader.onVideoPlaybackStreamOpen(currentAccount, uri.getAuthority(), (Long) dataSpec.customData, dataSpec.position);
+        }
         allStreams.put(document.id, this);
         loadOperation = FileLoader.getInstance(currentAccount).loadStreamFile(this, document, null, parentObject, currentOffset = dataSpec.position, false, getCurrentPriority());
+        throwIfReadInterrupted();
         bytesRemaining = dataSpec.length == C.LENGTH_UNSET ? document.size - dataSpec.position : dataSpec.length;
         if (bytesRemaining < 0) {
             throw new EOFException();
@@ -103,6 +117,7 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
         transferStarted(dataSpec);
         if (loadOperation != null) {
             currentFile = loadOperation.getCurrentFile();
+            throwIfReadInterrupted();
             if (currentFile != null) {
                 try {
                     file = new RandomAccessFile(currentFile, "r");
@@ -118,6 +133,10 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
         return bytesRemaining;
     }
 
+    public int getOpenGeneration() {
+        return openGeneration;
+    }
+
     private int getCurrentPriority() {
         Integer priority = priorityMap.getOrDefault(document.id, null);
         if (priority != null) {
@@ -126,8 +145,25 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
         return FileLoader.PRIORITY_HIGH;
     }
 
+    private static void throwIfReadInterrupted() throws InterruptedIOException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedIOException("STREAM_READ_CANCELLED");
+        }
+    }
+
+    private void throwIfDownloadFailed() throws IOException {
+        if (loadOperation == null) {
+            throw new IOException("STREAM_DOWNLOAD_UNAVAILABLE document=" + document.id);
+        }
+        String failure = loadOperation.getStreamFailure();
+        if (failure != null) {
+            throw new IOException(failure + " document=" + document.id + " offset=" + currentOffset);
+        }
+    }
+
     @Override
     public int read(byte[] buffer, int offset, int readLength) throws IOException {
+        throwIfReadInterrupted();
         if (readLength == 0) {
 //            FileLog.e("FileStreamLoadOperation " + document.id + " read 0 return");
             return 0;
@@ -135,68 +171,87 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
 //            FileLog.e("FileStreamLoadOperation " + document.id + " read RESULT_END_OF_INPUT");
             return C.RESULT_END_OF_INPUT;
         } else {
+            final FileLoadOperation.PlaybackReadDemand readDemand = new FileLoadOperation.PlaybackReadDemand(this, loadOperation);
             int availableLength = 0;
             int bytesRead;
             try {
                 if (bytesRemaining < readLength) {
                     readLength = (int) bytesRemaining;
                 }
-                while ((availableLength == 0 && opened) || file == null) {
-                    availableLength = (int) loadOperation.getDownloadedLengthFromOffset(currentOffset, readLength)[0];
-                    if (availableLength == 0) {
-                        countDownLatch = new CountDownLatch(1);
-                        FileLoadOperation loadOperation = FileLoader.getInstance(currentAccount).loadStreamFile(this, document, null, parentObject, currentOffset, false, getCurrentPriority());
-                        if (this.loadOperation != loadOperation) {
-//                            FileLog.e("FileStreamLoadOperation " + document.id + " read: changed operation!");
-                            this.loadOperation.removeStreamListener(this);
-                            this.loadOperation = loadOperation;
-                        }
-//                        FileLog.e("FileStreamLoadOperation " + document.id + " read sleeping.... Zzz");
-                        if (countDownLatch != null) {
-                            countDownLatch.await();
-                            countDownLatch = null;
-                        }
+                while (opened && (availableLength == 0 || file == null)) {
+                    if (!readDemand.isCurrent()) return 0;
+                    if (loadOperation == null) {
+                        throwIfDownloadFailed();
                     }
-//                    FileLog.e("FileStreamLoadOperation " + document.id + " read availableLength=" + availableLength);
-                    File currentFileFast = loadOperation.getCurrentFileFast();
-                    if (file == null || !Objects.equals(currentFile, currentFileFast)) {
-                        if (BuildVars.LOGS_ENABLED) {
-                            FileLog.d("check stream file " + currentFileFast);
-                        }
-                        if (file != null) {
-                            try {
-                                file.close();
-                            } catch (Exception ignore) {
-
+                    final CountDownLatch waitForData = new CountDownLatch(1);
+                    countDownLatch = waitForData;
+                    try {
+                        availableLength = (int) loadOperation.getDownloadedLengthFromOffset(currentOffset, readLength, readDemand)[0];
+                        throwIfReadInterrupted();
+                        if (availableLength == 0) {
+                            throwIfDownloadFailed();
+                            FileLoadOperation loadOperation = FileLoader.getInstance(currentAccount).loadStreamFile(this, document, null, parentObject, currentOffset, false, getCurrentPriority(), this.loadOperation, readDemand);
+                            throwIfReadInterrupted();
+                            if (!readDemand.isCurrent()) return 0;
+                            throwIfDownloadFailed();
+                            if (this.loadOperation != loadOperation) {
+    //                            FileLog.e("FileStreamLoadOperation " + document.id + " read: changed operation!");
+                                this.loadOperation.removeStreamListener(this);
+                                this.loadOperation = loadOperation;
                             }
+                            throwIfDownloadFailed();
+    //                        FileLog.e("FileStreamLoadOperation " + document.id + " read sleeping.... Zzz");
+                            waitForData.await();
                         }
-//                        FileLog.e("FileStreamLoadOperation " + document.id + " read update file from " + currentFile + " to " + currentFileFast + " me=" + this);
-                        currentFile = currentFileFast;
-                        if (currentFile != null) {
-                            try {
-                                file = new RandomAccessFile(currentFile, "r");
-                                file.seek(currentOffset);
-                                if (loadOperation.isFinished()) {
-                                    bytesRemaining = currentFile.length() - currentOffset;
+    //                    FileLog.e("FileStreamLoadOperation " + document.id + " read availableLength=" + availableLength);
+                        File currentFileFast = loadOperation.getCurrentFileFast();
+                        if (file == null || !Objects.equals(currentFile, currentFileFast)) {
+                            if (BuildVars.LOGS_ENABLED) {
+                                FileLog.d("check stream file " + currentFileFast);
+                            }
+                            if (file != null) {
+                                try {
+                                    file.close();
+                                } catch (Exception ignore) {
+
                                 }
-                            } catch (Throwable e) {
-
                             }
+    //                        FileLog.e("FileStreamLoadOperation " + document.id + " read update file from " + currentFile + " to " + currentFileFast + " me=" + this);
+                            currentFile = currentFileFast;
+                            if (currentFile != null) {
+                                try {
+                                    file = new RandomAccessFile(currentFile, "r");
+                                    file.seek(currentOffset);
+                                    if (loadOperation.isFinished()) {
+                                        bytesRemaining = currentFile.length() - currentOffset;
+                                    }
+                                } catch (Throwable e) {
+
+                                }
+                            }
+                        } else {
+    //                        FileLog.e("FileStreamLoadOperation " + document.id + " read have exact same file");
                         }
-                    } else {
-//                        FileLog.e("FileStreamLoadOperation " + document.id + " read have exact same file");
+                    } finally {
+                        if (countDownLatch == waitForData) countDownLatch = null;
                     }
                 }
                 if (!opened) {
 //                    FileLog.e("FileStreamLoadOperation " + document.id + " read return, not opened");
                     return 0;
                 }
+                throwIfReadInterrupted();
                 bytesRead = file.read(buffer, offset, availableLength);
                 if (bytesRead > 0) {
                     currentOffset += bytesRead;
                     bytesRemaining -= bytesRead;
                     bytesTransferred(bytesRead);
                 }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                InterruptedIOException failure = new InterruptedIOException("STREAM_READ_CANCELLED");
+                failure.initCause(e);
+                throw failure;
             } catch (Exception e) {
                 throw new IOException(e);
             }
@@ -211,6 +266,8 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
 
     @Override
     public void close() {
+        // Reject stage-queue demands from this open even if another seek is queued.
+        openGeneration++;
 //        FileLog.e("FileStreamLoadOperation " + document.id + " close me=" + this);
         if (loadOperation != null) {
             loadOperation.removeStreamListener(this);
@@ -229,20 +286,15 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
             opened = false;
             transferEnded();
         }
-        if (countDownLatch != null) {
-         //   FileLog.d("FileStreamLoadOperation count down");
-            countDownLatch.countDown();
-            countDownLatch = null;
-        }
+        CountDownLatch waiting = countDownLatch;
+        if (waiting != null) waiting.countDown();
     }
 
     @Override
     public void newDataAvailable() {
 //        FileLog.e("FileStreamLoadOperation " + document.id + " newDataAvailable me=" + this);
-        if (countDownLatch != null) {
-            countDownLatch.countDown();
-            countDownLatch = null;
-        }
+        CountDownLatch waiting = countDownLatch;
+        if (waiting != null) waiting.countDown();
     }
 
     public static void setPriorityForDocument(TLRPC.Document document, int priority) {

@@ -1,141 +1,157 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:focusableInTouchMode="true"
-    android:focusable="true"
-    android:orientation="vertical">
+    android:layout_height="wrap_content">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
-
-        <Button
-            android:id="@+id/btn_edit_custom"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content" />
+        android:focusableInTouchMode="true"
+        android:focusable="true"
+        android:orientation="vertical"
+        android:padding="12dp">
 
         <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content">
+            android:layout_width="match_parent"
+            android:layout_height="40dp"
+            android:gravity="center_vertical">
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="跳转时间："
+                android:text="快进秒数"
                 android:textColor="@color/black"
-                android:textSize="16sp" />
+                android:textSize="13sp" />
 
             <EditText
                 android:id="@+id/et_switch_time"
-                android:layout_width="wrap_content"
-                android:padding="5dp"
-                android:layout_height="wrap_content"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
                 android:background="@null"
+                android:gravity="center"
                 android:inputType="number"
-                android:text="3"
-                android:textColor="@color/black" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="15dp">
+                android:selectAllOnFocus="true"
+                android:textColor="@color/black"
+                android:textSize="14sp" />
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="分片片段："
+                android:text="分段数"
                 android:textColor="@color/black"
-                android:textSize="16sp" />
+                android:textSize="13sp" />
 
             <EditText
                 android:id="@+id/et_switch_count"
-                android:layout_width="wrap_content"
-                android:padding="5dp"
-                android:layout_height="wrap_content"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
                 android:background="@null"
+                android:gravity="center"
                 android:inputType="number"
-                android:text="60"
-                android:textColor="@color/black" />
-        </LinearLayout>
-
-    </LinearLayout>
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
-
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="15dp">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="并行下载数："
+                android:selectAllOnFocus="true"
                 android:textColor="@color/black"
-                android:textSize="16sp" />
-
-            <EditText
-                android:id="@+id/et_max_download_request"
-                android:layout_width="wrap_content"
-                android:padding="5dp"
-                android:layout_height="wrap_content"
-                android:background="@null"
-                android:inputType="number"
-                android:text="-1"
-                android:textColor="@color/black" />
+                android:textSize="14sp" />
         </LinearLayout>
-        <TextView
-            android:id="@+id/tv_current_request_count"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="当前并行下载数："
-            android:layout_marginStart="30dp"
-            android:textColor="@color/black"
-            android:textSize="16sp" />
-    </LinearLayout>
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content">
-        <SeekBar
-            android:id="@+id/seekBar"
+        <Switch
+            android:id="@+id/switch_download_boost"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:max="50"
-            android:progress="20"/>
+            android:minHeight="44dp"
+            android:text="下载优化"
+            android:textColor="@color/black"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/tv_download_realtime_speed"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="36dp"
+            android:gravity="center_vertical"
+            android:padding="6dp"
+            android:background="#EAF7EE"
+            android:text="文件实时下载：0 KB/s（近 3 秒）"
+            android:textColor="@color/black"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tv_download_current_profile"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="44dp"
+            android:gravity="center_vertical"
+            android:background="?android:attr/selectableItemBackground"
+            android:clickable="true"
+            android:focusable="true"
+            android:text="选择下载方案 ▾"
+            android:textColor="@color/black"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/tv_download_test_results"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textColor="@color/black"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/tv_download_test_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="4dp"
+            android:maxLines="2"
+            android:ellipsize="end"
+            android:textColor="#666666"
+            android:textSize="12sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <Button
+                android:id="@+id/btn_restart_download_test"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_weight="1"
+                android:minWidth="0dp"
+                android:text="开始轮测"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btn_enter_download"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_weight="1"
+                android:minWidth="0dp"
+                android:text="下载列表"
+                android:textSize="13sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <Button
+                android:id="@+id/btn_cancel_download"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_weight="1"
+                android:minWidth="0dp"
+                android:text="取消全部下载"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btn_download_anomalies"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_weight="1"
+                android:minWidth="0dp"
+                android:text="异常记录"
+                android:textSize="13sp" />
+        </LinearLayout>
     </LinearLayout>
-
-    <LinearLayout
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        >
-        <Button
-            android:id="@+id/btn_cancel_download"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="取消下载"/>
-
-        <Button
-            android:id="@+id/btn_enter_download"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="进入下载页2"/>
-
-        <Button
-            android:id="@+id/btn_select_more"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="选中多个下载"/>
-
-
-    </LinearLayout>
-
-</LinearLayout>
+</ScrollView>

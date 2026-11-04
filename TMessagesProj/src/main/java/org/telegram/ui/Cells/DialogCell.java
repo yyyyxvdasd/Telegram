@@ -1291,7 +1291,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 updateMessageThumbs();
                 messageNameString = getMessageNameString();
                 messageString = formatTopicsNames();
-                String restrictionReason = message != null ? MessagesController.getRestrictionReason(message.messageOwner.restriction_reason) : null;
+                String restrictionReason = message != null ? message.getDisplayRestrictionReason() : null;
                 buttonString = message != null ? getMessageStringFormatted(messageFormatType, restrictionReason, messageNameString, true) : "";
                 if (applyName && buttonString.length() >= 0 && messageNameString != null) {
                     SpannableStringBuilder spannableStringBuilder = SpannableStringBuilder.valueOf(buttonString);
@@ -1397,7 +1397,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                             }
                         }
                     } else {
-                        String restrictionReason = MessagesController.getRestrictionReason(message.messageOwner.restriction_reason);
+                        String restrictionReason = message.getDisplayRestrictionReason();
                         TLRPC.User fromUser = null;
                         TLRPC.Chat fromChat = null;
                         long fromId = message.getFromChatId();
@@ -4848,7 +4848,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
         if (message == null) {
             return;
         }
-        String restrictionReason = MessagesController.getRestrictionReason(message.messageOwner.restriction_reason);
+        String restrictionReason = message.getDisplayRestrictionReason();
         if (groupMessages != null && groupMessages.size() > 1 && TextUtils.isEmpty(restrictionReason) && currentDialogFolderId == 0 && encryptedChat == null) {
             thumbsCount = 0;
             hasVideoThumb = false;
@@ -4906,10 +4906,10 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
             hasVideoThumb = hasVideoThumb || (message.isVideo() || message.isRoundVideo());
             if (thumbsCount < 3) {
                 thumbsCount++;
-                drawPlay[index] = (message.isVideo() || message.isRoundVideo()) && !message.hasMediaSpoilers();
-                drawSpoiler[index] = message.hasMediaSpoilers();
+                drawPlay[index] = (message.isVideo() || message.isRoundVideo()) && !message.shouldDrawMediaSpoilers();
+                drawSpoiler[index] = message.shouldDrawMediaSpoilers();
                 int size = message.type == MessageObject.TYPE_PHOTO && selectedThumb != null ? selectedThumb.size : 0;
-                String filter = message.hasMediaSpoilers() ? "5_5_b" : "20_20";
+                String filter = message.shouldDrawMediaSpoilers() ? "5_5_b" : "20_20";
                 thumbImage[index].setImage(ImageLocation.getForObject(selectedThumb, photoThumbsObject), filter, ImageLocation.getForObject(smallThumb, photoThumbsObject), filter, size, null, message, 0);
                 thumbImage[index].setRoundRadius(message.isRoundVideo() ? dp(18) : dp(2));
                 needEmoji = false;

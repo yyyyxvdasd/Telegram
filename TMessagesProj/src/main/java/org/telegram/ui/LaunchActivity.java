@@ -493,7 +493,6 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             }
         };
         //todo ysz
-        TgUtilsKt.checkAddCustomBtn(this);
         itemAnimator = new SideMenultItemAnimator(sideMenu);
         sideMenu.setItemAnimator(itemAnimator);
         sideMenu.setBackgroundColor(Theme.getColor(Theme.key_chats_menuBackground));

@@ -155,6 +155,7 @@ import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.DownloadController;
 import org.telegram.messenger.Emoji;
 import org.telegram.messenger.FileLoader;
+import org.telegram.custom.download.DownloadTrafficAudit;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.FileStreamLoadOperation;
 import org.telegram.messenger.ImageLoader;
@@ -8687,6 +8688,10 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         if (videoPlayer == null && (photoViewerWebView == null || !photoViewerWebView.isControllable())) {
             return;
         }
+        if (videoPlayer != null) {
+            FileLoader.setVideoPlaybackBuffering(this, playbackState == ExoPlayer.STATE_BUFFERING);
+            if (playbackState == ExoPlayer.STATE_READY) FileLoader.onVideoPlaybackReady(this);
+        }
         if (photoViewerWebView != null && photoViewerWebView.isControllable() && !playWhenReady) {
             toggleActionBar(true, true);
         }
@@ -8879,6 +8884,10 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         }
     }
 
+    private static long getInitialVideoPositionMs(float progress, long durationMs) {
+        return progress > 0 && progress < 1 && durationMs > 0 ? (long) (progress * durationMs) : C.TIME_UNSET;
+    }
+
     private void preparePlayer(Uri uri, boolean playWhenReady, boolean preview) {
         preparePlayer(uri, playWhenReady, preview, null);
     }
@@ -8896,7 +8905,15 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         lastBufferedPositionCheck = 0;
         firstAnimationDelay = true;
         inPreview = preview;
-        releasePlayer(false);
+        releasePlayer(false, preview);
+        if (!preview) {
+            if (currentMessageObject != null && currentMessageObject.getDocument() != null && uri != null && "tg".equals(uri.getScheme())) {
+                currentMessageObject.putInDownloadsStore = true;
+            }
+            int playbackAccount = currentMessageObject != null ? currentMessageObject.currentAccount : currentAccount;
+            String playbackFileName = uri != null && "tg".equals(uri.getScheme()) ? uri.getAuthority() : currentFileNames[0];
+            FileLoader.setVideoPlaybackDownload(this, playbackAccount, playbackFileName);
+        }
         if (imagesArrLocals.isEmpty()) {
             createVideoTextureView(null);
         }
@@ -9036,6 +9053,10 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     if (videoPlayer != player) {
                         return;
                     }
+                    DownloadTrafficAudit.anomaly("video_playback_error", currentAccount,
+                            currentMessageObject == null ? null : currentMessageObject.getFileName(),
+                            player.getPlaybackErrorDetails(e));
+                    FileLoader.clearVideoPlaybackDownload(PhotoViewer.this);
                     FileLog.e(e);
                     if (!menuItem.isSubItemVisible(gallery_menu_openin)) {
                         return;
@@ -9188,7 +9209,23 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 }
             }
 
-            videoPlayer.preparePlayer(uri, "other");
+            // Resolve a saved/explicit position before prepare starts any loading.
+            if (currentMessageObject != null && currentMessageObject.forceSeekTo >= 0) {
+                seekToProgressPending = currentMessageObject.forceSeekTo;
+                currentMessageObject.forceSeekTo = -1;
+            }
+            long initialPositionMs = !preview && uri != null && "tg".equals(uri.getScheme())
+                    ? getInitialVideoPositionMs(seekToProgressPending,
+                            currentMessageObject != null ? (long) (currentMessageObject.getDuration() * 1000) : 0)
+                    : C.TIME_UNSET;
+            if (initialPositionMs >= 0) {
+                videoPlayerSeekbar.setProgress(seekToProgressPending);
+                seekToProgressPending = 0;
+                org.telegram.custom.download.DownloadTrafficAudit.event("video_initial_position", currentAccount,
+                        currentMessageObject.getFileName(), "positionMs=" + initialPositionMs + " deferredSeek=false");
+            }
+            if (initialPositionMs >= 0) FileLoader.setVideoPlaybackInitialPosition(this, initialPositionMs);
+            videoPlayer.preparePlayer(uri, "other", FileLoader.PRIORITY_HIGH, initialPositionMs);
             videoPlayer.setPlayWhenReady(playWhenReady);
         }
 
@@ -9386,6 +9423,13 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     }
 
     private void releasePlayer(boolean onClose) {
+        releasePlayer(onClose, true);
+    }
+
+    private void releasePlayer(boolean onClose, boolean releaseDownload) {
+        if (releaseDownload) {
+            FileLoader.clearVideoPlaybackDownload(this);
+        }
         usedSurfaceView = false;
         if (videoPlayer != null) {
             cancelVideoPlayRunnable();
@@ -12462,7 +12506,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     setItemVisible(editItem, canPaint, animated && !pipItemVisible && !shouldMasksItemBeVisible);
                     setItemVisible(masksItem, shouldMasksItemBeVisible, !pipItemVisible);
                 }
-                String restrictionReason = MessagesController.getRestrictionReason(newMessageObject.messageOwner.restriction_reason);
+                String restrictionReason = newMessageObject.getDisplayRestrictionReason();
                 if (!TextUtils.isEmpty(restrictionReason)) {
                     caption = restrictionReason;
                 } else if (captionTranslated && newMessageObject.messageOwner != null && newMessageObject.messageOwner.translatedText != null && TextUtils.equals(newMessageObject.messageOwner.translatedToLanguage, TranslateAlert2.getToLanguage())) {
@@ -13167,6 +13211,20 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         setImageIndex(index, true, false);
     }
 
+    /** Bind the next video before releasing the previous player, without reopening background queues. */
+    private void releasePlayerForMediaSwitch(boolean isVideo) {
+        // Non-streamable files must be able to finish ordinary downloading before a player can open them.
+        boolean handoff = isVideo && currentMessageObject != null && SharedConfig.streamMedia
+                && SharedConfig.isAutoplayVideo() && !dontAutoPlay
+                && currentMessageObject.canStreamVideo() && !DialogObject.isEncryptedDialog(currentMessageObject.getDialogId());
+        if (handoff) {
+            int account = currentMessageObject != null ? currentMessageObject.currentAccount : currentAccount;
+            FileLoader.setVideoPlaybackDownload(this, account, currentFileNames[0]);
+            DownloadTrafficAudit.event("viewer_target_handoff", account, currentFileNames[0], "phase=before_player_release");
+        }
+        releasePlayer(false, !handoff);
+    }
+
     private void setImageIndex(int index, boolean init, boolean animateCaption) {
         if (currentIndex == index || placeProvider == null) {
             return;
@@ -13411,7 +13469,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 canZoom = !isEmbedVideo && (!imagesArrLocals.isEmpty() || (currentFileNames[0] != null && /*!isVideo && */photoProgressViews[0].backgroundState != 0));
             }
             updateMinMax(scale);
-            releasePlayer(false);
+            releasePlayerForMediaSwitch(isVideo);
         }
         if (isVideo && videoPath != null) {
             isStreaming = false;
@@ -14266,7 +14324,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             }
 
             if (messageObject != null) {
-                String restrictionReason = MessagesController.getRestrictionReason(messageObject.messageOwner.restriction_reason);
+                String restrictionReason = messageObject.getDisplayRestrictionReason();
                 if (!TextUtils.isEmpty(restrictionReason)) {
                     imageReceiver.setImageBitmap(parentActivity.getResources().getDrawable(R.drawable.photoview_placeholder));
                     return;
@@ -15379,6 +15437,31 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         }
     }
 
+    private Runnable afterMediaNavigation;
+
+    /** UI thread: navigate only after this overlay has actually been removed. */
+    public boolean closeForMediaNavigation(Runnable onClosed) {
+        if (onClosed == null || afterMediaNavigation != null) return false;
+        if (!isVisible) {
+            if (windowView != null && windowView.getParent() != null) return false;
+            onClosed.run();
+            return true;
+        }
+        if (parentActivity == null || placeProvider == null || currentEditMode != EDIT_MODE_NONE
+                || qualityChooseView != null && qualityChooseView.getTag() != null || checkAnimation()) return false;
+        afterMediaNavigation = onClosed;
+        closePhoto(false, false);
+        return true;
+    }
+
+    private void finishMediaNavigation() {
+        Runnable onClosed = afterMediaNavigation;
+        afterMediaNavigation = null;
+        if (onClosed == null) return;
+        if (windowView == null || windowView.getParent() == null) onClosed.run();
+        else DownloadTrafficAudit.anomaly("media_navigation_blocked", currentAccount, null, "overlay=attached");
+    }
+
     public void closePhoto(boolean animated, boolean fromEditMode) {
         if (!fromEditMode && currentEditMode != EDIT_MODE_NONE) {
             if (currentEditMode == EDIT_MODE_PAINT && photoPaintView != null) {
@@ -15832,6 +15915,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     }
 
     public void destroyPhotoViewer() {
+        afterMediaNavigation = null;
         if (parentActivity == null || windowView == null) {
             return;
         }
@@ -15870,7 +15954,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         if (doneButtonPressed) {
             releasePlayer(true);
         }
-        if (currentMessageObject != null && !currentMessageObject.putInDownloadsStore) {
+        if (currentMessageObject != null && !currentMessageObject.putInDownloadsStore
+                && !FileLoader.isRetainedDownloadTarget(currentMessageObject.currentAccount, currentMessageObject.getFileName())) {
             FileLoader.getInstance(currentAccount).cancelLoadFile(currentMessageObject.getDocument());
         }
         isVisible = false;
@@ -15932,6 +16017,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             } catch (Exception e) {
                 FileLog.e(e);
             }
+            finishMediaNavigation();
         });
         if (placeProvider != null) {
             placeProvider.willHidePhotoViewer();
@@ -16535,13 +16621,12 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     }
 
     private void switchToNextIndex(int add, boolean init) {
+        // setImageIndex transfers the target and releases the old player as one UI-thread sequence.
         if (currentMessageObject != null) {
-            releasePlayer(false);
             FileLoader.getInstance(currentAccount).cancelLoadFile(currentMessageObject.getDocument());
         } else if (currentPageBlock != null) {
             final TLObject media = pageBlocksAdapter.getMedia(currentIndex);
             if (media instanceof TLRPC.Document) {
-                releasePlayer(false);
                 FileLoader.getInstance(currentAccount).cancelLoadFile((TLRPC.Document) media);
             }
         }
@@ -17626,7 +17711,11 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         if (uri == null) {
             if (download) {
                 if (currentMessageObject !=  null) {
-                    if (!FileLoader.getInstance(currentAccount).isLoadingFile(currentFileNames[0])) {
+                    if (!FileLoader.getInstance(currentAccount).isLoadingFile(currentFileNames[0])
+                            || !FileLoader.isVideoPlaybackActive() && FileLoader.hasRetainedDownloadTarget()
+                            && (!FileLoader.isRetainedDownloadTarget(currentAccount, currentFileNames[0])
+                            || FileLoader.isRetainedDownloadTargetStopped(currentAccount, currentFileNames[0]))) {
+                        FileLoader.selectDownloadTargetForUser(currentAccount, currentFileNames[0]);
                         FileLoader.getInstance(currentAccount).loadFile(currentMessageObject.getDocument(), currentMessageObject, FileLoader.PRIORITY_NORMAL, 0);
                     } else {
                         FileLoader.getInstance(currentAccount).cancelLoadFile(currentMessageObject.getDocument());

@@ -83,18 +83,32 @@ public class FileLoaderPriorityQueue {
         }
         checkOperationsScheduled = true;
         workerQueue.cancelRunnable(checkOperationsRunnable);
-        workerQueue.postRunnable(checkOperationsRunnable, 20);
+        workerQueue.postRunnable(checkOperationsRunnable, org.telegram.custom.TgUtilsKt.getDownloadBoostEnabled() ? 0 : 20);
     }
 
     private void checkLoadingOperationInternal() {
         int activeCount = 0;
         int lastPriority = 0;
         boolean pauseAllNextOperations = false;
+        boolean videoMode = FileLoader.isVideoPlaybackActive() || FileLoader.hasRetainedDownloadTarget() || FileLoader.hasVisibleCoverDownloads();
         int max = type == TYPE_LARGE ? MessagesController.getInstance(currentAccount).largeQueueMaxActiveOperations : MessagesController.getInstance(currentAccount).smallQueueMaxActiveOperations;
+        if (org.telegram.custom.TgUtilsKt.getDownloadBoostEnabled()) {
+            // Keep the per-file request windows full without opening dozens of
+            // competing large downloads on the same datacenter connections.
+            max = type == TYPE_LARGE ? 3 : 8;
+        }
         tmpListOperations.clear();
         for (int i = 0; i < allOperations.size(); i++) {
             FileLoadOperation prevOperation = i > 0 ? allOperations.get(i - 1) : null;
             FileLoadOperation operation = allOperations.get(i);
+            if (videoMode) {
+                if (!FileLoader.isDownloadAllowed(currentAccount, operation.getFileName())) {
+                    operation.pause(true);
+                } else if (!operation.preFinished) {
+                    tmpListOperations.add(operation);
+                }
+                continue;
+            }
             if (i > 0 && !pauseAllNextOperations) {
                 if (type == TYPE_LARGE) {
                     if (prevOperation != null && prevOperation.isStory && prevOperation.getPriority() >= PRIORITY_VALUE_MAX && operation.getPriority() <= PRIORITY_VALUE_LOW) {

@@ -73,6 +73,8 @@ public class SharedDocumentCell extends FrameLayout implements DownloadControlle
     private TextView captionTextView;
 
     private boolean drawDownloadIcon = true;
+    private boolean showDownloadQueueState;
+    private final android.graphics.Rect downloadCoverVisibleRect = new android.graphics.Rect();
 
     private boolean needDivider;
 
@@ -364,6 +366,7 @@ public class SharedDocumentCell extends FrameLayout implements DownloadControlle
 
     @Override
     protected void onDetachedFromWindow() {
+        setDownloadCoverVisible(false);
         super.onDetachedFromWindow();
         DownloadController.getInstance(currentAccount).removeLoadingFileObserver(this);
     }
@@ -499,6 +502,30 @@ public class SharedDocumentCell extends FrameLayout implements DownloadControlle
         updateFileExistIcon(animated);
     }
 
+    public void setDownloadCoverVisible(boolean visible) {
+        if (showDownloadQueueState) thumbImageView.getImageReceiver().setVisibleMessageCover(visible
+                && thumbImageView.getVisibility() == VISIBLE && thumbImageView.getLocalVisibleRect(downloadCoverVisibleRect));
+    }
+
+    public void setShowDownloadQueueState(boolean show) {
+        showDownloadQueueState = show;
+        updateDateView();
+    }
+
+    private String getDownloadQueueStatus() {
+        if (!showDownloadQueueState || loaded || message == null || message.getDocument() == null) return "";
+        String fileName = message.getFileName();
+        int priority = FileLoader.getInstance(currentAccount).getDownloadListPriority(fileName);
+        if (priority == 0) return "下载中";
+        if (priority == 2) return "已暂停";
+        if (!FileLoader.isDownloadAllowed(currentAccount, fileName)) {
+            if (FileLoader.hasVisibleCoverDownloads()) return "等待封面";
+            if (FileLoader.isVideoPlaybackActive()) return "等待当前视频";
+            if (FileLoader.hasRetainedDownloadTarget()) return "非优先任务，已暂停";
+        }
+        return "排队中";
+    }
+
     private void updateDateView() {
         if (message == null || message.getDocument() == null) {
             return;
@@ -510,6 +537,8 @@ public class SharedDocumentCell extends FrameLayout implements DownloadControlle
         } else {
             fileSize = String.format(Locale.ENGLISH, "%s / %s", AndroidUtilities.formatFileSize(downloadedSize), AndroidUtilities.formatFileSize(message.getDocument().size));
         }
+        String queueStatus = getDownloadQueueStatus();
+        if (!queueStatus.isEmpty()) fileSize = queueStatus + " · " + fileSize;
         if (viewType == VIEW_TYPE_GLOBAL_SEARCH) {
             CharSequence fromName = FilteredSearchView.createFromInfoString(message, true, 2, dateTextView.getPaint());
 
@@ -591,6 +620,7 @@ public class SharedDocumentCell extends FrameLayout implements DownloadControlle
             }
             DownloadController.getInstance(currentAccount).removeLoadingFileObserver(this);
         }
+        if (showDownloadQueueState) updateDateView();
     }
 
     public MessageObject getMessage() {

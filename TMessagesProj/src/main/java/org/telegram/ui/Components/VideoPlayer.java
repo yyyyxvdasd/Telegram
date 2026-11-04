@@ -60,12 +60,14 @@ import com.google.android.exoplayer2.video.SurfaceNotValidException;
 import com.google.android.exoplayer2.video.VideoListener;
 import com.google.android.exoplayer2.video.VideoSize;
 
+import org.telegram.custom.download.PlaybackFailureDetails;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.DispatchQueue;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FourierTransform;
 import org.telegram.messenger.NotificationCenter;
+import org.telegram.messenger.Utilities;
 import org.telegram.messenger.secretmedia.ExtendedDefaultDataSourceFactory;
 import org.telegram.ui.Stories.recorder.StoryEntry;
 
@@ -195,7 +197,7 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
                     DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
                     DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
                     100,
-                    DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+                    3000, // Resume after buffering 3 seconds of playable media.
                     DefaultLoadControl.DEFAULT_TARGET_BUFFER_BYTES,
                     DefaultLoadControl.DEFAULT_PRIORITIZE_TIME_OVER_SIZE_THRESHOLDS,
                     DefaultLoadControl.DEFAULT_BACK_BUFFER_DURATION_MS,
@@ -209,6 +211,7 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
                 factory = new DefaultRenderersFactory(ApplicationLoader.applicationContext);
             }
             factory.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER);
+            factory.setEnableDecoderFallback(true);
             player = new ExoPlayer.Builder(ApplicationLoader.applicationContext).setRenderersFactory(factory)
                     .setTrackSelector(trackSelector)
                     .setLoadControl(loadControl).build();
@@ -314,6 +317,10 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
     }
 
     public void preparePlayer(Uri uri, String type, int priority) {
+        preparePlayer(uri, type, priority, C.TIME_UNSET);
+    }
+
+    public void preparePlayer(Uri uri, String type, int priority, long startPositionMs) {
         this.videoUri = uri;
         this.videoType = type;
         this.audioUri = null;
@@ -327,7 +334,8 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
         isStreaming = scheme != null && !scheme.startsWith("file");
         ensurePlayerCreated();
         MediaSource mediaSource = mediaSourceFromUri(uri, type);
-        player.setMediaSource(mediaSource, true);
+        if (startPositionMs >= 0) player.setMediaSource(mediaSource, startPositionMs);
+        else player.setMediaSource(mediaSource, true);
         player.prepare();
     }
 
@@ -526,8 +534,18 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
 
     public void seekTo(long positionMs, boolean fast) {
         if (player != null) {
+            Runnable seekApplied = null;
+            if (currentUri != null && "tg".equals(currentUri.getScheme())) {
+                seekApplied = FileLoader.getInstance(Utilities.parseInt(currentUri.getQueryParameter("account")))
+                        .onVideoPlaybackSeek(currentUri.getAuthority());
+            }
             player.setSeekParameters(fast ? SeekParameters.CLOSEST_SYNC : SeekParameters.EXACT);
             player.seekTo(positionMs);
+            if (seekApplied != null) {
+                final Runnable acknowledgement = seekApplied;
+                player.createMessage((type, payload) -> acknowledgement.run())
+                        .setLooper(player.getPlaybackLooper()).send();
+            }
         }
     }
 
@@ -666,6 +684,18 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
                 delegate.onError(this, error);
             }
         });
+    }
+
+    public String getPlaybackErrorDetails(Exception error) {
+        String scheme = videoUri == null ? null : videoUri.getScheme();
+        String sourceType = "tg".equals(scheme) ? "telegram_stream"
+                : scheme == null || "file".equals(scheme) ? "local_file"
+                : "content".equals(scheme) ? "content" : "other_stream";
+        return "source=" + sourceType + " positionMs=" + getCurrentPosition()
+                + " bufferedMs=" + (player == null ? 0 : player.getBufferedPosition())
+                + " durationMs=" + getDuration() + " reinitAttempted=" + triedReinit
+                + " decoderFallback=true " + PlaybackFailureDetails.describe(error,
+                player == null ? null : player.getVideoFormat(), player == null ? null : player.getAudioFormat());
     }
 
     public VideoSize getVideoSize() {

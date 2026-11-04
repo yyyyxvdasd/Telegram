@@ -209,6 +209,14 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
     private boolean flipImage;
     private boolean visibleOnScreen = true;
     public boolean shouldCheckVisibleOnScreen;
+    private boolean coverLoadingPaused;
+
+    public void setCoverLoadingPaused(boolean paused) {
+        if (coverLoadingPaused != paused) {
+            coverLoadingPaused = paused;
+            checkImageReceiversAttachState();
+        }
+    }
     public float parentBoundsTop;
     public int parentBoundsBottom;
 
@@ -1191,6 +1199,11 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
     private int backgroundDrawableRight;
     private int backgroundDrawableTop;
     private int backgroundDrawableBottom;
+    private final Paint interceptionBadgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF deletionBadgeBounds = new RectF();
+    private final RectF restrictionBadgeBounds = new RectF();
+    private MessageObject interceptionBadgeMessage;
+    private int pressedInterceptionBadge;
     private int viaWidth;
     private int viaNameWidth;
     private boolean viaOnly;
@@ -3053,7 +3066,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 int offset = AndroidUtilities.dp(27);
                 area2 = x >= buttonX + offset && x <= buttonX + offset + side && y >= buttonY + offset && y <= buttonY + offset + side;
             }
-            boolean allowClickButtons = currentMessageObject == null || !currentMessageObject.hasMediaSpoilers() || currentMessageObject.isMediaSpoilersRevealed || buttonState == 1;
+            boolean allowClickButtons = currentMessageObject == null || !currentMessageObject.shouldDrawMediaSpoilers() || currentMessageObject.isMediaSpoilersRevealed || buttonState == 1;
             if (area2) {
                 miniButtonPressed = 1;
                 invalidate();
@@ -3179,7 +3192,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 int offset = AndroidUtilities.dp(27);
                 area2 = x >= buttonX + offset && x <= buttonX + offset + side && y >= buttonY + offset && y <= buttonY + offset + side;
             }
-            if (!area2 && (currentMessageObject == null || !currentMessageObject.hasMediaSpoilers() || currentMessageObject.isVoice() || currentMessageObject.isMediaSpoilersRevealed)) {
+            if (!area2 && (currentMessageObject == null || !currentMessageObject.shouldDrawMediaSpoilers() || currentMessageObject.isVoice() || currentMessageObject.isMediaSpoilersRevealed)) {
                 if (buttonState == 0 || buttonState == 1 || buttonState == 2) {
                     area = x >= buttonX - AndroidUtilities.dp(12) && x <= buttonX - AndroidUtilities.dp(12) + backgroundWidth && y >= (drawInstantView ? buttonY : namesOffset + mediaOffsetY) && y <= (drawInstantView ? buttonY + side : namesOffset + mediaOffsetY + AndroidUtilities.dp(82));
                 } else {
@@ -3475,6 +3488,10 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 checkTextSelection(event);
                 return super.onTouchEvent(event);
             }
+        }
+
+        if (checkInterceptionBadgeTouch(event)) {
+            return true;
         }
 
         if (checkTextSelection(event)) {
@@ -4350,7 +4367,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
     }
 
     private void didClickedImage() {
-        if (currentMessageObject.hasMediaSpoilers() && !currentMessageObject.needDrawBluredPreview() && !currentMessageObject.isMediaSpoilersRevealed) {
+        if (currentMessageObject.shouldDrawMediaSpoilers() && !currentMessageObject.needDrawBluredPreview() && !currentMessageObject.isMediaSpoilersRevealed) {
             startRevealMedia(lastTouchX, lastTouchY);
             return;
         }
@@ -4691,6 +4708,9 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
             }
         }
         attachedToWindow = false;
+        if (shouldCheckVisibleOnScreen) {
+            visibleOnScreen = false;
+        }
         avatarImage.onDetachedFromWindow();
         checkImageReceiversAttachState();
         if (addedForTest && currentUrl != null && currentWebFile != null) {
@@ -4856,16 +4876,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 }
                 giveawayMessageCell.onAttachedToWindow();
                 giveawayResultsMessageCell.onAttachedToWindow();
-                replyImageReceiver.onAttachedToWindow();
                 locationImageReceiver.onAttachedToWindow();
-                blurredPhotoImage.onAttachedToWindow();
-                if (photoImage.onAttachedToWindow()) {
-                    if (drawPhotoImage) {
-                        updateButtonState(false, false, false);
-                    }
-                } else {
-                    updateButtonState(false, false, false);
-                }
                 animatedEmojiReplyStack = AnimatedEmojiSpan.update(AnimatedEmojiDrawable.CACHE_TYPE_MESSAGES, this, false, animatedEmojiReplyStack, replyTextLayout);
                 animatedEmojiDescriptionStack = AnimatedEmojiSpan.update(AnimatedEmojiDrawable.CACHE_TYPE_MESSAGES, this, false, animatedEmojiDescriptionStack, descriptionLayout);
                 updateAnimatedEmojis();
@@ -4882,10 +4893,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                         commentAvatarImages[a].onDetachedFromWindow();
                     }
                 }
-                replyImageReceiver.onDetachedFromWindow();
                 locationImageReceiver.onDetachedFromWindow();
-                photoImage.onDetachedFromWindow();
-                blurredPhotoImage.onDetachedFromWindow();
                 giveawayMessageCell.onDetachedFromWindow();
                 giveawayResultsMessageCell.onDetachedFromWindow();
 
@@ -4895,20 +4903,39 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
             }
         }
 
-        boolean newVisibleState = attachedToWindow && (visibleOnScreen || !shouldCheckVisibleOnScreen);
-        if (newVisibleState != imageReceiversVisibleState) {
-            imageReceiversVisibleState = newVisibleState;
-            if (newVisibleState) {
-                fileAttach(true, currentMessageObject);
-            } else {
-                fileDetach(currentMessageObject);
+        updateMediaImageReceiversAttachState(attachedToWindow && !coverLoadingPaused && (visibleOnScreen || !shouldCheckVisibleOnScreen));
+    }
+
+    private void updateMediaImageReceiversAttachState(boolean visible) {
+        if (imageReceiversVisibleState == visible) {
+            return;
+        }
+        imageReceiversVisibleState = visible;
+        photoImage.setVisibleMessageCover(visible && shouldCheckVisibleOnScreen);
+        blurredPhotoImage.setVisibleMessageCover(visible && shouldCheckVisibleOnScreen);
+        replyImageReceiver.setVisibleMessageCover(visible && shouldCheckVisibleOnScreen);
+        if (visible) {
+            int priority = shouldCheckVisibleOnScreen ? FileLoader.PRIORITY_HIGH : FileLoader.PRIORITY_NORMAL;
+            photoImage.setFileLoadingPriority(priority);
+            blurredPhotoImage.setFileLoadingPriority(priority);
+            replyImageReceiver.setFileLoadingPriority(priority);
+            replyImageReceiver.onAttachedToWindow();
+            blurredPhotoImage.onAttachedToWindow();
+            if (!photoImage.onAttachedToWindow() || drawPhotoImage) {
+                updateButtonState(false, false, false);
             }
+            fileAttach(true, currentMessageObject);
+        } else {
+            replyImageReceiver.onDetachedFromWindow();
+            photoImage.onDetachedFromWindow();
+            blurredPhotoImage.onDetachedFromWindow();
+            fileDetach(currentMessageObject);
         }
     }
 
     private void fileAttach(boolean checkUI, final MessageObject messageObject) {
         if (photoImage != null) {
-            photoImage.setFileLoadingPriority(FileLoader.PRIORITY_NORMAL);
+            photoImage.setFileLoadingPriority(shouldCheckVisibleOnScreen ? FileLoader.PRIORITY_HIGH : FileLoader.PRIORITY_NORMAL);
         }
         if (checkUI && messageObject != null && (isRoundVideo || messageObject.isVideo())) {
             checkVideoPlayback(true, null);
@@ -6645,7 +6672,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                             } else if (documentAttachType == DOCUMENT_ATTACH_TYPE_VIDEO) {
                                 photoImage.setNeedsQualityThumb(true);
                                 photoImage.setShouldGenerateQualityThumb(true);
-                                if (!isSmallImage && SharedConfig.isAutoplayVideo() && !currentMessageObject.isRepostPreview && (!currentMessageObject.hasMediaSpoilers() || currentMessageObject.isMediaSpoilersRevealed || currentMessageObject.revealingMediaSpoilers) && (
+                                if (!isSmallImage && SharedConfig.isAutoplayVideo() && !currentMessageObject.isRepostPreview && (!currentMessageObject.shouldDrawMediaSpoilers() || currentMessageObject.isMediaSpoilersRevealed || currentMessageObject.revealingMediaSpoilers) && (
                                         (currentMessageObject.mediaExists || currentMessageObject.attachPathExists) ||
                                                 messageObject.canStreamVideo() && DownloadController.getInstance(currentAccount).canDownloadMedia(currentMessageObject)
                                 )) {
@@ -6706,7 +6733,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                                 blurredPhotoImage.getBitmap().recycle();
                                 blurredPhotoImage.setImageBitmap((Bitmap) null);
                             }
-                            if (photoImage.getBitmap() != null && !photoImage.getBitmap().isRecycled() && currentMessageObject.hasMediaSpoilers() && !currentMessageObject.isMediaSpoilersRevealed) {
+                            if (photoImage.getBitmap() != null && !photoImage.getBitmap().isRecycled() && currentMessageObject.shouldDrawMediaSpoilers() && !currentMessageObject.isMediaSpoilersRevealed) {
                                 blurredPhotoImage.setImageBitmap(Utilities.stackBlurBitmapMax(photoImage.getBitmap(), currentMessageObject.isRoundVideo()));
                                 blurredPhotoImage.setColorFilter(getFancyBlurFilter());
                             }
@@ -7833,7 +7860,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                         blurredPhotoImage.getBitmap().recycle();
                         blurredPhotoImage.setImageBitmap((Bitmap) null);
                     }
-                    if (photoImage.getBitmap() != null && !photoImage.getBitmap().isRecycled() && currentMessageObject.hasMediaSpoilers() && !currentMessageObject.isMediaSpoilersRevealed) {
+                    if (photoImage.getBitmap() != null && !photoImage.getBitmap().isRecycled() && currentMessageObject.shouldDrawMediaSpoilers() && !currentMessageObject.isMediaSpoilersRevealed) {
                         blurredPhotoImage.setImageBitmap(Utilities.stackBlurBitmapMax(photoImage.getBitmap(), currentMessageObject.isRoundVideo()));
                         blurredPhotoImage.setColorFilter(getFancyBlurFilter());
                     }
@@ -8333,7 +8360,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                         currentPhotoObjectThumb.size = -1;
                     }
 
-                    if (SharedConfig.isAutoplayVideo() && !currentMessageObject.isRepostPreview && (!currentMessageObject.hasMediaSpoilers() || currentMessageObject.isMediaSpoilersRevealed || currentMessageObject.revealingMediaSpoilers) && messageObject.type == MessageObject.TYPE_VIDEO && !messageObject.needDrawBluredPreview() &&
+                    if (SharedConfig.isAutoplayVideo() && !currentMessageObject.isRepostPreview && (!currentMessageObject.shouldDrawMediaSpoilers() || currentMessageObject.isMediaSpoilersRevealed || currentMessageObject.revealingMediaSpoilers) && messageObject.type == MessageObject.TYPE_VIDEO && !messageObject.needDrawBluredPreview() &&
                             ((currentMessageObject.mediaExists || currentMessageObject.attachPathExists) || messageObject.canStreamVideo() && DownloadController.getInstance(currentAccount).canDownloadMedia(currentMessageObject))
                     ) {
                         if (currentPosition != null) {
@@ -8466,7 +8493,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                     blurredPhotoImage.getBitmap().recycle();
                     blurredPhotoImage.setImageBitmap((Bitmap) null);
                 }
-                if (photoImage.getBitmap() != null && !photoImage.getBitmap().isRecycled() && currentMessageObject.hasMediaSpoilers() && !currentMessageObject.isMediaSpoilersRevealed) {
+                if (photoImage.getBitmap() != null && !photoImage.getBitmap().isRecycled() && currentMessageObject.shouldDrawMediaSpoilers() && !currentMessageObject.isMediaSpoilersRevealed) {
                     blurredPhotoImage.setImageBitmap(Utilities.stackBlurBitmapMax(photoImage.getBitmap(), currentMessageObject.isRoundVideo()));
                     blurredPhotoImage.setColorFilter(getFancyBlurFilter());
                 }
@@ -8541,7 +8568,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 } else {
                     photoImage.setImageCoords(0, y + namesOffset + additionalTop, photoWidth, photoHeight);
                 }
-                if (messageObject.hasMediaSpoilers() && SpoilerEffect2.supports()) {
+                if (messageObject.shouldDrawMediaSpoilers() && SpoilerEffect2.supports()) {
                     if (mediaSpoilerEffect2 == null) {
                         mediaSpoilerEffect2 = SpoilerEffect2.getInstance(this);
                         if (mediaSpoilerEffect2Index != null) {
@@ -11084,7 +11111,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                             } else {
                                 imageDrawn = true;
                             }
-                            if (currentMessageObject.hasMediaSpoilers()) {
+                            if (currentMessageObject.shouldDrawMediaSpoilers()) {
                                 drawBlurredPhoto(canvas);
                             }
                             canvas.restore();
@@ -11106,7 +11133,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                             } else {
                                 imageDrawn = true;
                             }
-                            if (currentMessageObject.hasMediaSpoilers()) {
+                            if (currentMessageObject.shouldDrawMediaSpoilers()) {
                                 drawBlurredPhoto(canvas);
                             }
                         }
@@ -11715,6 +11742,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
     public boolean drawingToBitmap;
 
     public void drawBlurredPhoto(Canvas canvas) {
+        if (currentMessageObject == null || !currentMessageObject.shouldDrawMediaSpoilers()) return;
         if (currentMessageObject.isMediaSpoilersRevealed || mediaSpoilerRevealProgress == 1f) {
             return;
         }
@@ -12207,7 +12235,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                             } else {
                                 imageDrawn = true;
                             }
-                            if (currentMessageObject.hasMediaSpoilers()) {
+                            if (currentMessageObject.shouldDrawMediaSpoilers()) {
                                 blurredPhotoImage.setAlpha(alpha);
                                 drawBlurredPhoto(canvas);
                                 blurredPhotoImage.setAlpha(1f);
@@ -12219,7 +12247,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                             } else {
                                 imageDrawn = true;
                             }
-                            if (currentMessageObject.hasMediaSpoilers()) {
+                            if (currentMessageObject.shouldDrawMediaSpoilers()) {
                                 drawBlurredPhoto(canvas);
                             }
                         }
@@ -12351,7 +12379,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                         } else {
                             imageDrawn = true;
                         }
-                        if (currentMessageObject.hasMediaSpoilers()) {
+                        if (currentMessageObject.shouldDrawMediaSpoilers()) {
                             blurredPhotoImage.setAlpha(alpha);
                             drawBlurredPhoto(canvas);
                             blurredPhotoImage.setAlpha(1f);
@@ -12363,7 +12391,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                         } else {
                             imageDrawn = true;
                         }
-                        if (currentMessageObject.hasMediaSpoilers()) {
+                        if (currentMessageObject.shouldDrawMediaSpoilers()) {
                             drawBlurredPhoto(canvas);
                         }
                     }
@@ -12818,7 +12846,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
     }
 
     private boolean allowDrawPhotoImage() {
-        return !currentMessageObject.hasMediaSpoilers() || currentMessageObject.isMediaSpoilersRevealed || mediaSpoilerRevealProgress != 0f || blurredPhotoImage.getBitmap() == null;
+        return !currentMessageObject.shouldDrawMediaSpoilers() || currentMessageObject.isMediaSpoilersRevealed || mediaSpoilerRevealProgress != 0f || blurredPhotoImage.getBitmap() == null;
     }
 
     public void layoutTextXY(boolean parent) {
@@ -14200,7 +14228,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 blurredPhotoImage.getBitmap().recycle();
                 blurredPhotoImage.setImageBitmap((Bitmap) null);
             }
-            if (currentMessageObject.hasMediaSpoilers() && imageReceiver.getBitmap() != null && !imageReceiver.getBitmap().isRecycled()) {
+            if (currentMessageObject.shouldDrawMediaSpoilers() && imageReceiver.getBitmap() != null && !imageReceiver.getBitmap().isRecycled()) {
                 blurredPhotoImage.setImageBitmap(Utilities.stackBlurBitmapMax(imageReceiver.getBitmap(), currentMessageObject.isRoundVideo()));
                 blurredPhotoImage.setColorFilter(getFancyBlurFilter());
             }
@@ -15070,7 +15098,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                     TLRPC.PhotoSize photoSize = null;
                     TLRPC.PhotoSize thumbPhotoSize = null;
                     if (messageObject.replyMessageObject != null) {
-                        hasReplySpoiler = messageObject.replyMessageObject.hasMediaSpoilers();
+                        hasReplySpoiler = messageObject.replyMessageObject.shouldDrawMediaSpoilers();
                         photoSize = FileLoader.getClosestPhotoSizeWithSize(messageObject.replyMessageObject.photoThumbs2, 320);
                         thumbPhotoSize = FileLoader.getClosestPhotoSizeWithSize(messageObject.replyMessageObject.photoThumbs2, 40);
                         photoObject = messageObject.replyMessageObject.photoThumbsObject2;
@@ -15891,7 +15919,90 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
         if (isWidthAdaptive()) {
             canvas.restore();
         }
+        drawInterceptionBadges(canvas);
         updateSelectionTextPosition();
+    }
+
+    private void drawInterceptionBadges(Canvas canvas) {
+        deletionBadgeBounds.setEmpty();
+        restrictionBadgeBounds.setEmpty();
+        interceptionBadgeMessage = currentMessageObject;
+        int flags = currentMessageObject.getInterceptionFlags();
+        if (flags == 0 || groupPhotoInvisible || currentMessageObject.preview) {
+            return;
+        }
+        float left = backgroundDrawableLeft + transitionParams.deltaLeft;
+        if (isWidthAdaptive()) {
+            left -= getBoundsLeft();
+        }
+        float radius = AndroidUtilities.dp(7);
+        float cx = Math.max(radius + AndroidUtilities.dp(1), left - AndroidUtilities.dp(10));
+        if (!currentMessageObject.isOutOwner() && isAvatarVisible) {
+            cx = left + AndroidUtilities.dp(3);
+        }
+        float cy = backgroundDrawableTop + AndroidUtilities.dp(12);
+        if ((flags & 1) != 0) {
+            drawInterceptionBadge(canvas, deletionBadgeBounds, cx, cy, radius, true);
+            cy += AndroidUtilities.dp(18);
+        }
+        if ((flags & 2) != 0) {
+            // Very short messages still keep both markers inside the cell.
+            if (cy + radius > getHeight()) {
+                cx += AndroidUtilities.dp(18);
+                cy = backgroundDrawableTop + AndroidUtilities.dp(12);
+            }
+            drawInterceptionBadge(canvas, restrictionBadgeBounds, cx, cy, radius, false);
+        }
+    }
+
+    private void drawInterceptionBadge(Canvas canvas, RectF bounds, float cx, float cy, float radius, boolean deletion) {
+        bounds.set(cx - radius, cy - radius, cx + radius, cy + radius);
+        interceptionBadgePaint.setStyle(Paint.Style.FILL);
+        interceptionBadgePaint.setColor(getThemedColor(Theme.key_chat_serviceBackground));
+        interceptionBadgePaint.setAlpha((int) (255 * alphaInternal));
+        canvas.drawCircle(cx, cy, radius, interceptionBadgePaint);
+        interceptionBadgePaint.setColor(getThemedColor(Theme.key_chat_serviceText));
+        interceptionBadgePaint.setAlpha((int) (255 * alphaInternal));
+        interceptionBadgePaint.setStrokeWidth(AndroidUtilities.dpf2(1.3f));
+        interceptionBadgePaint.setStrokeCap(Paint.Cap.ROUND);
+        if (deletion) {
+            float r = AndroidUtilities.dp(3);
+            interceptionBadgePaint.setStyle(Paint.Style.STROKE);
+            canvas.drawArc(cx - r, cy - r, cx + r, cy + r, -160, 290, false, interceptionBadgePaint);
+            canvas.drawLine(cx - r, cy - r, cx - r, cy, interceptionBadgePaint);
+            canvas.drawLine(cx - r, cy - r, cx, cy - r, interceptionBadgePaint);
+        } else {
+            canvas.drawLine(cx, cy - AndroidUtilities.dp(3), cx, cy, interceptionBadgePaint);
+            canvas.drawCircle(cx, cy + AndroidUtilities.dp(3), AndroidUtilities.dpf2(.8f), interceptionBadgePaint);
+        }
+    }
+
+    private boolean checkInterceptionBadgeTouch(MotionEvent event) {
+        if (interceptionBadgeMessage != currentMessageObject) {
+            pressedInterceptionBadge = 0;
+            return false;
+        }
+        int action = event.getActionMasked();
+        float x = event.getX(), y = event.getY();
+        if (action == MotionEvent.ACTION_DOWN) {
+            pressedInterceptionBadge = deletionBadgeBounds.contains(x, y) ? 1 : restrictionBadgeBounds.contains(x, y) ? 2 : 0;
+            return pressedInterceptionBadge != 0;
+        }
+        if (pressedInterceptionBadge == 0) {
+            return false;
+        }
+        RectF bounds = pressedInterceptionBadge == 1 ? deletionBadgeBounds : restrictionBadgeBounds;
+        if (action == MotionEvent.ACTION_UP) {
+            if (bounds.contains(x, y)) {
+                String text = pressedInterceptionBadge == 1 ? "已拦截撤回，保留本地消息" : "已忽略显示限制，显示收到的原始内容";
+                Toast.makeText(getContext(), text, Toast.LENGTH_SHORT).show();
+                playSoundEffect(SoundEffectConstants.CLICK);
+            }
+            pressedInterceptionBadge = 0;
+        } else if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_MOVE && !bounds.contains(x, y)) {
+            pressedInterceptionBadge = 0;
+        }
+        return true;
     }
 
     @SuppressLint("WrongCall")
@@ -17679,7 +17790,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                     replyImageReceiver.setImageCoords(replySelectorRect.left + AndroidUtilities.dp(8), replySelectorRect.top + AndroidUtilities.dp((isReplyQuote && replyTextLayout != null && replyTextLayout.getLineCount() <= 1 ? 2 : 0) + 5), replyImageSz, replyImageSz);
                     replyImageReceiver.draw(canvas);
 
-                    if (currentMessageObject != null && currentMessageObject.hasValidReplyMessageObject() && currentMessageObject.replyMessageObject.hasMediaSpoilers()) {
+                    if (currentMessageObject != null && currentMessageObject.hasValidReplyMessageObject() && currentMessageObject.replyMessageObject.shouldDrawMediaSpoilers()) {
                         int[] rad = replyImageReceiver.getRoundRadius();
                         mediaSpoilerRadii[0] = mediaSpoilerRadii[1] = rad[0];
                         mediaSpoilerRadii[2] = mediaSpoilerRadii[3] = rad[1];
@@ -18619,7 +18730,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
             rect.set(x1 - offsetX, y1, offsetX + x1 + timeWidth + AndroidUtilities.dp((bigRadius ? 12 : 8) + (currentMessageObject.isOutOwner() ? 20 + (currentMessageObject.type == MessageObject.TYPE_EMOJIS ? 4 : 0) : 0)), y1 + timeHeight);
 
             if (!currentMessageObject.isQuickReply()) {
-                if (currentMessageObject.hasMediaSpoilers() && currentMessageObject.type != MessageObject.TYPE_ROUND_VIDEO) {
+                if (currentMessageObject.shouldDrawMediaSpoilers() && currentMessageObject.type != MessageObject.TYPE_ROUND_VIDEO) {
                     rectPath.rewind();
                     rectPath.addRoundRect(rect, r, r, Path.Direction.CW);
                     canvas.save();
@@ -20196,18 +20307,18 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
             if (
                 (!isRoundVideo || !hasLinkPreview) &&
                 (!currentMessageObject.needDrawBluredPreview() || !MediaController.getInstance().isPlayingMessage(currentMessageObject)) &&
-                !(currentMessageObject.hasMediaSpoilers() && (!currentMessageObject.isMediaSpoilersRevealed || !currentMessageObject.revealingMediaSpoilers) && SharedConfig.isAutoplayVideo() && !currentMessageObject.isRepostPreview && currentMessagesGroup == null && (radialProgress.getIcon() == MediaActionDrawable.ICON_PLAY || radialProgress.getIcon() == MediaActionDrawable.ICON_NONE))
+                !(currentMessageObject.shouldDrawMediaSpoilers() && (!currentMessageObject.isMediaSpoilersRevealed || !currentMessageObject.revealingMediaSpoilers) && SharedConfig.isAutoplayVideo() && !currentMessageObject.isRepostPreview && currentMessagesGroup == null && (radialProgress.getIcon() == MediaActionDrawable.ICON_PLAY || radialProgress.getIcon() == MediaActionDrawable.ICON_NONE))
             ) {
                 if (currentMessageObject.needDrawBluredPreview()) {
                     radialProgress.overrideCircleAlpha = 0f;
                 } else if (isRoundVideo && !on) {
                     radialProgress.overrideCircleAlpha = .25f + .75f * (1f - getVideoTranscriptionProgress());
                 }
-                if (!currentMessageObject.isRoundOnce() && (!SharedConfig.isAutoplayVideo() || currentMessagesGroup != null) && currentMessageObject.hasMediaSpoilers() && !currentMessageObject.isMediaSpoilersRevealed && radialProgress.getIcon() == MediaActionDrawable.ICON_PLAY) {
+                if (!currentMessageObject.isRoundOnce() && (!SharedConfig.isAutoplayVideo() || currentMessagesGroup != null) && currentMessageObject.shouldDrawMediaSpoilers() && !currentMessageObject.isMediaSpoilersRevealed && radialProgress.getIcon() == MediaActionDrawable.ICON_PLAY) {
                     canvas.saveLayerAlpha(radialProgress.getProgressRect(), (int) (mediaSpoilerRevealProgress * 0xFF), Canvas.ALL_SAVE_FLAG);
                 }
                 drawRadialProgress(canvas);
-                if (!currentMessageObject.isRoundOnce() && (!SharedConfig.isAutoplayVideo() || currentMessagesGroup != null) && currentMessageObject.hasMediaSpoilers() && !currentMessageObject.isMediaSpoilersRevealed && radialProgress.getIcon() == MediaActionDrawable.ICON_PLAY) {
+                if (!currentMessageObject.isRoundOnce() && (!SharedConfig.isAutoplayVideo() || currentMessagesGroup != null) && currentMessageObject.shouldDrawMediaSpoilers() && !currentMessageObject.isMediaSpoilersRevealed && radialProgress.getIcon() == MediaActionDrawable.ICON_PLAY) {
                     canvas.restore();
                 }
                 if (currentMessageObject.needDrawBluredPreview() || isRoundVideo && !on) {

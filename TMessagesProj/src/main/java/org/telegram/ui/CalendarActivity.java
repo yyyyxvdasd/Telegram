@@ -1126,7 +1126,7 @@ public class CalendarActivity extends BaseFragment implements NotificationCenter
                     PeriodDay periodDay = messagesByDays.get(key);
                     MessageObject messageObject = periodDay.messageObject;
                     if (messageObject != null) {
-                        boolean hasMediaSpoilers = messageObject.hasMediaSpoilers();
+                        boolean hasMediaSpoilers = messageObject.shouldDrawMediaSpoilers();
                         if (messageObject.isVideo()) {
                             TLRPC.Document document = messageObject.getDocument();
                             TLRPC.PhotoSize thumb = FileLoader.getClosestPhotoSizeWithSize(document.thumbs, 50);
@@ -1264,7 +1264,7 @@ public class CalendarActivity extends BaseFragment implements NotificationCenter
                         imagesByDays.get(i).setImageCoords(cx - (AndroidUtilities.dp(44) - pad) / 2f, cy - (AndroidUtilities.dp(44) - pad) / 2f, AndroidUtilities.dp(44) - pad, AndroidUtilities.dp(44) - pad);
                         imagesByDays.get(i).draw(canvas);
 
-                        if (messagesByDays.get(i) != null && messagesByDays.get(i).messageObject != null && messagesByDays.get(i).messageObject.hasMediaSpoilers()) {
+                        if (messagesByDays.get(i) != null && messagesByDays.get(i).messageObject != null && messagesByDays.get(i).messageObject.shouldDrawMediaSpoilers()) {
                             float rad = (AndroidUtilities.dp(44) - pad) / 2f;
                             path.rewind();
                             path.addCircle(cx, cy, rad, Path.Direction.CW);

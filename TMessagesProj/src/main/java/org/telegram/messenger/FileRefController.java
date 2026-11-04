@@ -3,7 +3,6 @@ package org.telegram.messenger;
 import android.os.SystemClock;
 import android.util.Log;
 
-import org.telegram.custom.TgUtilsKt;
 import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
@@ -15,6 +14,22 @@ import java.util.Arrays;
 import java.util.HashMap;
 
 public class FileRefController extends BaseController {
+
+    private static final String TAG = "FileRef";
+
+    private static class MessageReferenceSource {
+        final long dialogId;
+        final long channelId;
+        final int messageId;
+        final boolean scheduled;
+
+        MessageReferenceSource(long dialogId, long channelId, int messageId, boolean scheduled) {
+            this.dialogId = dialogId;
+            this.channelId = channelId;
+            this.messageId = messageId;
+            this.scheduled = scheduled;
+        }
+    }
 
     private static class Requester {
         private TLRPC.InputFileLocation location;
@@ -303,6 +318,13 @@ public class FileRefController extends BaseController {
         }
 
         cleanupCache();
+        // These downloads already received FILE_REFERENCE_EXPIRED. A cached
+        // response can contain the rejected reference; query its source afresh.
+        if (parentObject instanceof MessageObject && args.length > 1 && args[1] instanceof FileLoadOperation) {
+            requestReferenceFromServer(parentObject, locationKey, parentKey, args);
+            return;
+        }
+
         CachedResult cachedResult = getCachedResponse(cacheKey);
         if (cachedResult != null) {
             if (!onRequestComplete(locationKey, parentKey, cachedResult.response, null,false, true)) {
@@ -349,6 +371,175 @@ public class FileRefController extends BaseController {
         waiters.clear();
     }
 
+    private ArrayList<MessageReferenceSource> getMessageReferenceSources(MessageObject messageObject) {
+        ArrayList<MessageReferenceSource> sources = new ArrayList<>();
+        addMessageReferenceSource(sources, messageObject.getDialogId(), messageObject.getChannelId(),
+                messageObject.getRealId(), messageObject.scheduled);
+        if (messageObject.scheduled && !sources.isEmpty()) {
+            return sources;
+        }
+        TLRPC.Message message = messageObject.messageOwner;
+        if (message.params != null) {
+            int id = Utilities.parseInt(message.params.get("fwd_id"));
+            long dialogId = Utilities.parseLong(message.params.get("fwd_peer"));
+            long channelId = dialogId < 0 && ChatObject.isChannel(getMessagesController().getChat(-dialogId)) ? -dialogId : 0;
+            addMessageReferenceSource(sources, dialogId, channelId, id, false);
+        }
+        TLRPC.MessageFwdHeader fwd = message.fwd_from;
+        if (fwd != null) {
+            if (fwd.saved_from_peer != null) {
+                addMessageReferenceSource(sources, MessageObject.getPeerId(fwd.saved_from_peer),
+                        fwd.saved_from_peer.channel_id, fwd.saved_from_msg_id, false);
+            }
+            if (fwd.from_id != null) {
+                addMessageReferenceSource(sources, MessageObject.getPeerId(fwd.from_id),
+                        fwd.from_id.channel_id, fwd.channel_post, false);
+            }
+        }
+        return sources;
+    }
+
+    private void addMessageReferenceSource(ArrayList<MessageReferenceSource> sources, long dialogId, long channelId, int messageId, boolean scheduled) {
+        if (messageId <= 0 || dialogId == 0 || DialogObject.isEncryptedDialog(dialogId)) {
+            return;
+        }
+        for (MessageReferenceSource source : sources) {
+            if (source.channelId == channelId && source.messageId == messageId && source.scheduled == scheduled &&
+                    (!scheduled || source.dialogId == dialogId)) {
+                return;
+            }
+        }
+        sources.add(new MessageReferenceSource(dialogId, channelId, messageId, scheduled));
+    }
+
+    private byte[] getMessageFileReference(TLRPC.Message message, TLRPC.InputFileLocation location, boolean[] needReplacement, TLRPC.InputFileLocation[] replacement) {
+        byte[] result = null;
+        if (message.media != null) {
+            if (message.media.document != null) {
+                result = getFileReference(message.media.document, location, needReplacement, replacement);
+            } else if (message.media.game != null) {
+                result = getFileReference(message.media.game.document, location, needReplacement, replacement);
+                if (result == null) {
+                    result = getFileReference(message.media.game.photo, location, needReplacement, replacement);
+                }
+            } else if (message.media.photo != null) {
+                result = getFileReference(message.media.photo, location, needReplacement, replacement);
+            } else if (message.media.webpage != null) {
+                result = getFileReference(message.media.webpage, location, needReplacement, replacement);
+            }
+        } else if (message.action instanceof TLRPC.TL_messageActionChatEditPhoto || message.action instanceof TLRPC.TL_messageActionSuggestProfilePhoto) {
+            result = getFileReference(message.action.photo, location, needReplacement, replacement);
+        }
+        return result;
+    }
+
+    private boolean hasFreshMessageReference(TLObject response, String locationKey) {
+        if (!(response instanceof TLRPC.messages_Messages)) {
+            return false;
+        }
+        ArrayList<Requester> requesters = locationRequester.get(locationKey);
+        if (requesters == null) {
+            return false;
+        }
+        for (Requester requester : requesters) {
+            if (requester.completed) {
+                continue;
+            }
+            for (TLRPC.Message message : ((TLRPC.messages_Messages) response).messages) {
+                byte[] reference = getMessageFileReference(message, requester.location, new boolean[1], new TLRPC.InputFileLocation[1]);
+                if (reference != null && reference.length > 0 && !isSameReference(requester.location.file_reference, reference)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void requestMessageReferenceFromServer(MessageObject parent, String locationKey, String parentKey) {
+        ArrayList<Long> chatIds = new ArrayList<>();
+        if (parent.getChannelId() != 0) {
+            chatIds.add(parent.getChannelId());
+        }
+        TLRPC.Message message = parent.messageOwner;
+        if (message.params != null) {
+            long dialogId = Utilities.parseLong(message.params.get("fwd_peer"));
+            if (dialogId < 0 && !DialogObject.isEncryptedDialog(dialogId)) {
+                chatIds.add(-dialogId);
+            }
+        }
+        if (message.fwd_from != null) {
+            if (message.fwd_from.saved_from_peer != null && message.fwd_from.saved_from_peer.channel_id != 0) {
+                chatIds.add(message.fwd_from.saved_from_peer.channel_id);
+            }
+            if (message.fwd_from.from_id != null && message.fwd_from.from_id.channel_id != 0) {
+                chatIds.add(message.fwd_from.from_id.channel_id);
+            }
+        }
+        chatIds.removeIf(id -> getMessagesController().getChat(id) != null);
+        if (chatIds.isEmpty()) {
+            requestMessageReference(parent, locationKey, parentKey, getMessageReferenceSources(parent), 0);
+            return;
+        }
+        // A locally forwarded message may outlive the source chat's in-memory
+        // cache. Load its routing/access metadata without blocking downloads.
+        getMessagesStorage().getStorageQueue().postRunnable(() -> {
+            ArrayList<TLRPC.Chat> chats = new ArrayList<>();
+            for (long id : chatIds) {
+                TLRPC.Chat chat = getMessagesStorage().getChat(id);
+                if (chat != null) {
+                    chats.add(chat);
+                }
+            }
+            Utilities.stageQueue.postRunnable(() -> {
+                getMessagesController().putChats(chats, true);
+                requestMessageReference(parent, locationKey, parentKey, getMessageReferenceSources(parent), 0);
+            });
+        });
+    }
+
+    private void requestMessageReference(MessageObject parent, String locationKey, String parentKey, ArrayList<MessageReferenceSource> sources, int index) {
+        if (!locationRequester.containsKey(locationKey)) {
+            return;
+        }
+        if (index >= sources.size()) {
+            Log.w(TAG, "refresh failed account=" + currentAccount + " file=" + locationKey +
+                    " localId=" + parent.getId() + " realId=" + parent.getRealId() + " sources=" + sources.size());
+            TLRPC.TL_error error = new TLRPC.TL_error();
+            error.code = 400;
+            error.text = "FILE_REFERENCE_REFRESH_FAILED";
+            onRequestComplete(locationKey, parentKey, null, error, false, false, parent);
+            return;
+        }
+        MessageReferenceSource source = sources.get(index);
+        TLObject request;
+        if (source.scheduled) {
+            TLRPC.TL_messages_getScheduledMessages req = new TLRPC.TL_messages_getScheduledMessages();
+            req.peer = getMessagesController().getInputPeer(source.dialogId);
+            req.id.add(source.messageId);
+            request = req;
+        } else if (source.channelId != 0) {
+            TLRPC.TL_channels_getMessages req = new TLRPC.TL_channels_getMessages();
+            req.channel = getMessagesController().getInputChannel(source.channelId);
+            req.id.add(source.messageId);
+            request = req;
+        } else {
+            TLRPC.TL_messages_getMessages req = new TLRPC.TL_messages_getMessages();
+            req.id.add(source.messageId);
+            request = req;
+        }
+        Log.d(TAG, "refresh account=" + currentAccount + " file=" + locationKey + " localId=" + parent.getId() +
+                " sourceDialog=" + source.dialogId + " sourceId=" + source.messageId + " channel=" + source.channelId + " attempt=" + (index + 1));
+        getConnectionsManager().sendRequest(request, (response, error) -> {
+            if (error == null && hasFreshMessageReference(response, locationKey)) {
+                onRequestComplete(locationKey, parentKey, response, null, true, false, parent);
+            } else {
+                Log.w(TAG, "source unusable account=" + currentAccount + " file=" + locationKey + " sourceId=" + source.messageId +
+                        " channel=" + source.channelId + " error=" + (error == null ? "missing_or_unchanged_reference" : error.text));
+                requestMessageReference(parent, locationKey, parentKey, sources, index + 1);
+            }
+        });
+    }
+
     private void requestReferenceFromServer(Object parentObject, String locationKey, String parentKey, Object[] args) {
         if (parentObject instanceof TL_stories.StoryItem) {
             TL_stories.StoryItem storyItem = (TL_stories.StoryItem) parentObject;
@@ -385,45 +576,7 @@ public class FileRefController extends BaseController {
             getConnectionsManager().sendRequest(req, (response, error) -> onRequestComplete(locationKey, parentKey, response, error, true, false));
         } else if (parentObject instanceof MessageObject) {
             MessageObject messageObject = (MessageObject) parentObject;
-            long channelId = messageObject.getChannelId();
-            //本地转发失败消息处理
-            ArrayList<Integer> reqIds= new ArrayList<>();
-            if(messageObject.getRealId()<0){
-                TLRPC.MessageFwdHeader fwd= messageObject.messageOwner.fwd_from;
-                if (fwd != null && fwd.from_id != null) {
-                    channelId = fwd.from_id.channel_id;
-                    int firstId=fwd.channel_post;
-                    reqIds.add(firstId);
-                    Log.i(TgUtilsKt.TAG,"send request messageObj local msg reqIds="+reqIds+", channelId="+channelId);
-                }
-            }
-            if (messageObject.scheduled) {
-                TLRPC.TL_messages_getScheduledMessages req = new TLRPC.TL_messages_getScheduledMessages();
-                req.peer = getMessagesController().getInputPeer(messageObject.getDialogId());
-                req.id.add(messageObject.getRealId());
-                getConnectionsManager().sendRequest(req, (response, error) -> onRequestComplete(locationKey, parentKey, response, error, true, false));
-            } else if (channelId != 0) {
-                TLRPC.TL_channels_getMessages req = new TLRPC.TL_channels_getMessages();
-                //todo ysz 可能调整这两个参数可以
-                req.channel = getMessagesController().getInputChannel(channelId);
-                req.id.add(messageObject.getRealId());
-                //todo ysz 将假消息id替换为真消息id
-                if(reqIds.size() > 0){
-                    req.id.clear();
-                    req.id.addAll(reqIds);
-                }
-                getConnectionsManager().sendRequest(req, (response, error) -> onRequestComplete(locationKey, parentKey, response, error, true, false, parentObject));
-            } else {
-                //todo ysz针对个人消息or机器人消息
-                TLRPC.TL_messages_getMessages req = new TLRPC.TL_messages_getMessages();
-                req.id.add(messageObject.getRealId());
-                //todo ysz 将假消息id替换为真消息id
-                if(reqIds.size() > 0){
-                    req.id.clear();
-                    req.id.addAll(reqIds);
-                }
-                getConnectionsManager().sendRequest(req, (response, error) -> onRequestComplete(locationKey, parentKey, response, error, true, false));
-            }
+            requestMessageReferenceFromServer(messageObject, locationKey, parentKey);
         } else if (parentObject instanceof TLRPC.TL_wallPaper) {
             TLRPC.TL_wallPaper wallPaper = (TLRPC.TL_wallPaper) parentObject;
             TLRPC.TL_account_getWallPaper req = new TLRPC.TL_account_getWallPaper();
@@ -690,6 +843,9 @@ public class FileRefController extends BaseController {
             getConnectionsManager().sendRequest(req, (RequestDelegate) requester.args[1]);
         } else if (requester.args[1] instanceof FileLoadOperation) {
             FileLoadOperation fileLoadOperation = (FileLoadOperation) requester.args[1];
+            if (fileLoadOperation.getStreamFailure() != null || fileLoadOperation.isFinished()) {
+                return true;
+            }
             String oldRef = null;
             String newRef = null;
             if (locationReplacement != null) {
@@ -704,7 +860,11 @@ public class FileRefController extends BaseController {
                     newRef = Utilities.bytesToHex(fileLoadOperation.location.file_reference);
                 }
             } else {
-                if (fromCache && isSameReference(requester.location.file_reference, file_reference)) {
+                if (isSameReference(requester.location.file_reference, file_reference)) {
+                    if (!fromCache) {
+                        Log.w(TAG, "refresh returned rejected reference file=" + requester.locationKey);
+                        fileLoadOperation.failFileReferenceRefresh();
+                    }
                     return false;
                 }
                 if (BuildVars.LOGS_ENABLED) {
@@ -752,7 +912,7 @@ public class FileRefController extends BaseController {
                 FileLoadOperation fileLoadOperation = (FileLoadOperation) args[1];
                 fileLoadOperation.requestingReference = false;
                 FileLog.e("debug_loading: " + fileLoadOperation.getCacheFileFinal().getName() + " reference can't update: fail operation ");
-                fileLoadOperation.onFail(false, 0);
+                fileLoadOperation.failFileReferenceRefresh();
             }
         }
     }
@@ -824,35 +984,15 @@ public class FileRefController extends BaseController {
                 if (!res.messages.isEmpty()) {
                     for (int i = 0, size3 = res.messages.size(); i < size3; i++) {
                         TLRPC.Message message = res.messages.get(i);
-                        if (message.media != null) {
-                            if (message.media.document != null) {
-                                result = getFileReference(message.media.document, requester.location, needReplacement, locationReplacement);
-                                if(result!=null&&parentObj instanceof MessageObject){
-                                    //找到文件处理，且为本地msg
-                                    MessageObject messageObject= (MessageObject) parentObj;
-                                    if(messageObject.getRealId()<0){
-                                        byte[] original=null;
-                                        if(messageObject.messageOwner.media!=null&&messageObject.messageOwner.media.document!=null){
-                                            original=messageObject.messageOwner.media.document.file_reference;
-                                        }
-                                        byte[] replace = message.media.document.file_reference;
-                                        messageObject.messageOwner.media = message.media;
-                                        Log.i(TgUtilsKt.TAG, "replace msgId=" + messageObject.getRealId() + ", original ref=" + Utilities.bytesToHex(original) + ", newRef=" + Utilities.bytesToHex(replace));
-                                        getMessagesStorage().replaceMessageIfExists(messageObject.messageOwner,new ArrayList<>(),new ArrayList<>(),false);
-                                    }
-                                }
-                            } else if (message.media.game != null) {
-                                result = getFileReference(message.media.game.document, requester.location, needReplacement, locationReplacement);
-                                if (result == null) {
-                                    result = getFileReference(message.media.game.photo, requester.location, needReplacement, locationReplacement);
-                                }
-                            } else if (message.media.photo != null) {
-                                result = getFileReference(message.media.photo, requester.location, needReplacement, locationReplacement);
-                            } else if (message.media.webpage != null) {
-                                result = getFileReference(message.media.webpage, requester.location, needReplacement, locationReplacement);
+                        result = getMessageFileReference(message, requester.location, needReplacement, locationReplacement);
+                        if (result != null && parentObj instanceof MessageObject && requester.location instanceof TLRPC.TL_inputDocumentFileLocation) {
+                            MessageObject parent = (MessageObject) parentObj;
+                            TLRPC.Document document = parent.getDocument();
+                            if (document != null && document.id == requester.location.id && !isSameReference(document.file_reference, result)) {
+                                // Keep local message/media metadata; only its matching reference changes.
+                                document.file_reference = result;
+                                getMessagesStorage().replaceMessageIfExists(parent.messageOwner, res.users, res.chats, false);
                             }
-                        } else if (message.action instanceof TLRPC.TL_messageActionChatEditPhoto || message.action instanceof TLRPC.TL_messageActionSuggestProfilePhoto) {
-                            result = getFileReference(message.action.photo, requester.location, needReplacement, locationReplacement);
                         }
                         if (result != null) {
                             if (cache) {

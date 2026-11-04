@@ -17,14 +17,14 @@
 #include "ByteArray.h"
 
 #define USE_DEBUG_SESSION false
-#define READ_BUFFER_SIZE 1024 * 1024 * 2
+#define READ_BUFFER_SIZE 1024 * 1024 * 4
 //#define DEBUG_VERSION
 #define PFS_ENABLED 1
 #define DEFAULT_DATACENTER_ID INT_MAX
 #define DC_UPDATE_TIME 60 * 60
 #define TEMP_AUTH_KEY_EXPIRE_TIME 24 * 60 * 60
 #define PROXY_CONNECTIONS_COUNT 4
-#define DOWNLOAD_CONNECTIONS_COUNT 2
+#define DOWNLOAD_CONNECTIONS_COUNT 16
 #define UPLOAD_CONNECTIONS_COUNT 4
 #define CONNECTION_BACKGROUND_KEEP_TIME 10000
 #define MAX_ACCOUNT_COUNT 5
@@ -175,6 +175,7 @@ enum RequestFlag {
     RequestFlagResendAfter = 512,
     RequestFlagIgnoreFloodWait = 1024,
     RequestFlagListenAfterCancel = 2048,
+    RequestFlagObserveNativeDispatch = 4096, // local timing callback, no scheduling effect
     RequestFlagIsCancel = 32768
 };
 

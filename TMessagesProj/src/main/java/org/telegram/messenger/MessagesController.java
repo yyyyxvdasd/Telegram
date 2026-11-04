@@ -10478,6 +10478,221 @@ public class MessagesController extends BaseController implements NotificationCe
         getMessagesStorage().checkIfFolderEmpty(folderId);
     }
 
+    private final HashSet<Long> archiveAndPinInProgress = new HashSet<>();
+
+    /** Custom chat-header action. UI thread; ordinary chats wait for both server confirmations. */
+    public void archiveAndPinDialog(long dialogId, Utilities.Callback<String> callback) {
+        if (archiveAndPinInProgress.contains(dialogId)) {
+            if (callback != null) callback.run("正在加入、加载或归档并置顶，请稍候");
+            return;
+        }
+        if (!DialogObject.isChatDialog(dialogId) && !DialogObject.isUserDialog(dialogId)
+                && !DialogObject.isEncryptedDialog(dialogId)) {
+            if (callback != null) callback.run("归档失败：当前对话类型不支持归档");
+            return;
+        }
+        if (dialogId == getUserConfig().getClientUserId() || dialogId == 777000 || isPromoDialog(dialogId, false)) {
+            if (callback != null) callback.run("归档失败：此会话不支持归档");
+            return;
+        }
+        archiveAndPinInProgress.add(dialogId);
+        prepareArchiveAndPinDialog(dialogId, callback);
+    }
+
+    private void prepareArchiveAndPinDialog(long dialogId, Utilities.Callback<String> callback) {
+        TLRPC.Chat chat = DialogObject.isChatDialog(dialogId) ? getChat(-dialogId) : null;
+        if (chat != null && ChatObject.isNotInChat(chat)) {
+            if (ChatObject.isKickedFromChat(chat)) {
+                finishArchiveAndPin(dialogId, callback, "加入失败：当前群组或频道已不可加入，无法归档");
+                return;
+            }
+            // Membership, not a missing dialog cache entry, decides whether joining is necessary.
+            addUserToChat(chat.id, getUserConfig().getCurrentUser(), 0, null, null, true,
+                    () -> loadArchiveAndPinDialog(dialogId, callback, true), error -> {
+                        if (error != null && "INVITE_REQUEST_SENT".equals(error.text)) {
+                            finishArchiveAndPin(dialogId, callback, "已提交加入申请，需管理员批准后才能归档并置顶");
+                        } else {
+                            finishArchiveAndPin(dialogId, callback, archiveAndPinError("加入失败，未执行归档", error));
+                        }
+                        return false; // This action reports errors through its Toast callback.
+                    });
+            return;
+        }
+        if (dialogs_dict.get(dialogId) != null) {
+            archiveAndPinPrepared(dialogId, callback);
+        } else if (DialogObject.isEncryptedDialog(dialogId)) {
+            finishArchiveAndPin(dialogId, callback, "归档失败：当前加密对话尚未加载，请返回列表后重试");
+        } else {
+            loadArchiveAndPinDialog(dialogId, callback, false);
+        }
+    }
+
+    private void loadArchiveAndPinDialog(long dialogId, Utilities.Callback<String> callback, boolean afterJoin) {
+        TLRPC.InputPeer peer = getInputPeer(dialogId);
+        if (peer == null || peer instanceof TLRPC.TL_inputPeerEmpty) {
+            finishArchiveAndPin(dialogId, callback, afterJoin
+                    ? "已加入，但归档失败：当前对话信息不可用" : "归档失败：当前对话信息不可用");
+            return;
+        }
+        TLRPC.TL_messages_getPeerDialogs request = new TLRPC.TL_messages_getPeerDialogs();
+        TLRPC.TL_inputDialogPeer inputDialogPeer = new TLRPC.TL_inputDialogPeer();
+        inputDialogPeer.peer = peer;
+        request.peers.add(inputDialogPeer);
+        getConnectionsManager().sendRequest(request, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+            if (error != null || !(response instanceof TLRPC.TL_messages_peerDialogs)) {
+                finishArchiveAndPin(dialogId, callback, archiveAndPinError(
+                        afterJoin ? "已加入，但归档失败：对话加载失败" : "归档失败：对话加载失败", error));
+                return;
+            }
+            TLRPC.TL_messages_peerDialogs result = (TLRPC.TL_messages_peerDialogs) response;
+            putUsers(result.users, false);
+            putChats(result.chats, false);
+            // Fresh membership data may resolve a preview that had no cached Chat either.
+            for (TLRPC.Chat chat : result.chats) {
+                if (chat.id == -dialogId && ChatObject.isNotInChat(chat)) {
+                    if (afterJoin) {
+                        finishArchiveAndPin(dialogId, callback, "加入状态尚未确认，暂不能归档并置顶，请稍后重试");
+                    } else {
+                        prepareArchiveAndPinDialog(dialogId, callback);
+                    }
+                    return;
+                }
+            }
+            TLRPC.Dialog loaded = null;
+            for (TLRPC.Dialog dialog : result.dialogs) {
+                DialogObject.initDialog(dialog);
+                if (dialog.id == dialogId) {
+                    loaded = dialog;
+                    break;
+                }
+            }
+            if (loaded == null) {
+                finishArchiveAndPin(dialogId, callback, afterJoin
+                        ? "已加入，但归档失败：服务器尚未返回该对话，请重试" : "归档失败：服务器尚未返回该对话，请重试");
+                return;
+            }
+            TLRPC.TL_messages_dialogs dialogs = new TLRPC.TL_messages_dialogs();
+            dialogs.dialogs.addAll(result.dialogs);
+            dialogs.messages.addAll(result.messages);
+            dialogs.users.addAll(result.users);
+            dialogs.chats.addAll(result.chats);
+            processLoadedDialogs(dialogs, null, null, loaded.folder_id, 0, 1,
+                    DIALOGS_LOAD_TYPE_UNKNOWN, false, false, false,
+                    () -> archiveAndPinPrepared(dialogId, callback));
+        }));
+    }
+
+    private void archiveAndPinPrepared(long dialogId, Utilities.Callback<String> callback) {
+        TLRPC.Dialog dialog = dialogs_dict.get(dialogId);
+        if (dialog == null) {
+            finishArchiveAndPin(dialogId, callback, "归档失败：对话尚未加载完成，请重试");
+            return;
+        }
+        if (dialog.folder_id == 1) {
+            pinArchivedDialog(dialogId, callback);
+            return;
+        }
+        if (DialogObject.isEncryptedDialog(dialogId)) {
+            if (addDialogToFolder(dialogId, 1, -1, 0) == 0) {
+                finishArchiveAndPin(dialogId, callback, "归档失败：无法移动当前会话");
+            } else {
+                pinArchivedDialog(dialogId, callback);
+            }
+            return;
+        }
+        TLRPC.InputPeer peer = getInputPeer(dialogId);
+        if (peer == null || peer instanceof TLRPC.TL_inputPeerEmpty) {
+            finishArchiveAndPin(dialogId, callback, "归档失败：当前会话信息不可用");
+            return;
+        }
+        TLRPC.TL_folders_editPeerFolders request = new TLRPC.TL_folders_editPeerFolders();
+        TLRPC.TL_inputFolderPeer folderPeer = new TLRPC.TL_inputFolderPeer();
+        folderPeer.folder_id = 1;
+        folderPeer.peer = peer;
+        request.folder_peers.add(folderPeer);
+        getConnectionsManager().sendRequest(request, (response, error) -> {
+            if (error != null || !(response instanceof TLRPC.Updates)) {
+                AndroidUtilities.runOnUIThread(() -> finishArchiveAndPin(dialogId, callback,
+                        archiveAndPinError("归档失败", error)));
+                return;
+            }
+            processUpdates((TLRPC.Updates) response, false);
+            AndroidUtilities.runOnUIThread(() -> {
+                TLRPC.Dialog archived = dialogs_dict.get(dialogId);
+                if (archived == null) {
+                    finishArchiveAndPin(dialogId, callback, "已归档，但置顶失败：当前会话已移除");
+                    return;
+                }
+                // Updates may already have applied this move. Never clear an existing archive pin again.
+                if (archived.folder_id != 1) {
+                    archived.folder_id = 1;
+                    archived.pinned = false;
+                    archived.pinnedNum = 0;
+                    hasArchivedChats = true;
+                    ensureFolderDialogExists(1, new boolean[1]);
+                    getMessagesStorage().setDialogsFolderId(null, null, dialogId, 1);
+                    sortDialogs(null);
+                    getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);
+                }
+                pinArchivedDialog(dialogId, callback);
+            });
+        });
+    }
+
+    private void pinArchivedDialog(long dialogId, Utilities.Callback<String> callback) {
+        TLRPC.Dialog dialog = dialogs_dict.get(dialogId);
+        if (dialog == null || dialog.folder_id != 1) {
+            finishArchiveAndPin(dialogId, callback, "置顶失败：会话已不在归档中，请重试");
+            return;
+        }
+        if (dialog.pinned) {
+            finishArchiveAndPin(dialogId, callback, "已归档并在归档内置顶");
+            return;
+        }
+        if (DialogObject.isEncryptedDialog(dialogId)) {
+            finishArchiveAndPin(dialogId, callback, pinDialog(dialogId, true, null, -1)
+                    ? "已归档并在归档内置顶" : "已归档，但置顶失败：当前会话不可用");
+            return;
+        }
+        TLRPC.InputPeer peer = getInputPeer(dialogId);
+        if (peer == null || peer instanceof TLRPC.TL_inputPeerEmpty) {
+            finishArchiveAndPin(dialogId, callback, "已归档，但置顶失败：当前会话信息不可用");
+            return;
+        }
+        TLRPC.TL_messages_toggleDialogPin request = new TLRPC.TL_messages_toggleDialogPin();
+        request.pinned = true;
+        TLRPC.TL_inputDialogPeer inputDialogPeer = new TLRPC.TL_inputDialogPeer();
+        inputDialogPeer.peer = peer;
+        request.peer = inputDialogPeer;
+        getConnectionsManager().sendRequest(request, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+            if (error != null || !(response instanceof TLRPC.TL_boolTrue)) {
+                finishArchiveAndPin(dialogId, callback, archiveAndPinError("已归档，但置顶失败", error));
+                return;
+            }
+            TLRPC.Dialog archived = dialogs_dict.get(dialogId);
+            if (archived == null || archived.folder_id != 1) {
+                finishArchiveAndPin(dialogId, callback, "置顶失败：会话状态已变化，请重试");
+                return;
+            }
+            finishArchiveAndPin(dialogId, callback, pinDialog(dialogId, true, null, -1)
+                    ? "已归档并在归档内置顶" : "已归档，但置顶失败：无法更新当前会话");
+        }));
+    }
+
+    private void finishArchiveAndPin(long dialogId, Utilities.Callback<String> callback, String message) {
+        archiveAndPinInProgress.remove(dialogId);
+        if (callback != null) callback.run(message);
+    }
+
+    private String archiveAndPinError(String prefix, TLRPC.TL_error error) {
+        if (error == null) return prefix + "：服务器未确认操作";
+        if ("PINNED_DIALOGS_TOO_MUCH".equals(error.text)) return prefix + "：归档内置顶数量已达上限";
+        if (error.text != null && error.text.startsWith("FLOOD_WAIT_")) return prefix + "：操作过于频繁，请稍后重试";
+        String reason = error.text != null && error.text.length() <= 96 && error.text.matches("[A-Z][A-Z0-9_]*")
+                ? error.text : "错误码 " + error.code;
+        return prefix + "（" + reason + "）";
+    }
+
     public int addDialogToFolder(long dialogId, int folderId, int pinnedNum, long taskId) {
         ArrayList<Long> arrayList = new ArrayList<>(1);
         arrayList.add(dialogId);
@@ -11368,6 +11583,10 @@ public class MessagesController extends BaseController implements NotificationCe
     private int DIALOGS_LOAD_TYPE_UNKNOWN = 3;
 
     public void processLoadedDialogs(final TLRPC.messages_Dialogs dialogsRes, ArrayList<TLRPC.EncryptedChat> encChats, ArrayList<TLRPC.UserFull> fullUsers, int folderId, int offset, int count, int loadType, boolean resetEnd, boolean migrate, boolean fromCache) {
+        processLoadedDialogs(dialogsRes, encChats, fullUsers, folderId, offset, count, loadType, resetEnd, migrate, fromCache, null);
+    }
+
+    private void processLoadedDialogs(final TLRPC.messages_Dialogs dialogsRes, ArrayList<TLRPC.EncryptedChat> encChats, ArrayList<TLRPC.UserFull> fullUsers, int folderId, int offset, int count, int loadType, boolean resetEnd, boolean migrate, boolean fromCache, Runnable onComplete) {
         Utilities.stageQueue.postRunnable(() -> {
             if (!firstGettingTask) {
                 getNewDeleteTask(null, null);
@@ -11399,6 +11618,7 @@ public class MessagesController extends BaseController implements NotificationCe
                         loadDialogs(folderId, 0, count, false);
                     }
                     getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);
+                    if (onComplete != null) onComplete.run();
                 });
                 return;
             }
@@ -11851,6 +12071,7 @@ public class MessagesController extends BaseController implements NotificationCe
                         }
                     }
                 }
+                if (onComplete != null) onComplete.run();
             });
         });
     }
@@ -15294,35 +15515,35 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     protected void deleteMessagesByPush(long dialogId, ArrayList<Integer> ids, long channelId) {
-        getMessagesStorage().getStorageQueue().postRunnable(() -> {
-            AndroidUtilities.runOnUIThread(() -> {
-                getNotificationCenter().postNotificationName(NotificationCenter.messagesDeleted, ids, channelId, false);
-                if (channelId == 0) {
-                    for (int b = 0, size2 = ids.size(); b < size2; b++) {
-                        Integer id = ids.get(b);
-                        MessageObject obj = dialogMessagesByIds.get(id);
-                        if (obj != null) {
-                            obj.deleted = true;
-                        }
+        interceptRemoteMessageDeletion(channelId == 0 ? dialogId : -channelId, ids, channelId != 0);
+        getMessagesStorage().getStorageQueue().postRunnable(() -> getMessagesStorage().deletePushMessages(dialogId, ids));
+    }
+
+    void interceptRemoteMessageDeletion(long dialogId, ArrayList<Integer> messageIds, boolean channelDeletion) {
+        final ArrayList<Integer> ids = new ArrayList<>(messageIds);
+        getMessagesStorage().markMessagesDeletionIntercepted(dialogId, ids);
+        AndroidUtilities.runOnUIThread(() -> {
+            if (dialogId == 0) {
+                for (int id : ids) {
+                    MessageObject obj = dialogMessagesByIds.get(id);
+                    if (obj != null) {
+                        obj.messageOwner.deletionIntercepted = true;
                     }
-                } else {
-                    ArrayList<MessageObject> objs = dialogMessage.get(-channelId);
-                    if (objs != null) {
-                        for (int i = 0; i < objs.size(); ++i) {
-                            MessageObject obj = objs.get(i);
-                            for (int b = 0, size2 = ids.size(); b < size2; b++) {
-                                if (obj.getId() == ids.get(b)) {
-                                    obj.deleted = true;
-                                    break;
-                                }
-                            }
+                }
+            } else {
+                ArrayList<MessageObject> objects = dialogMessage.get(dialogId);
+                if (objects != null) {
+                    for (MessageObject obj : objects) {
+                        if (obj != null && ids.contains(obj.getId())) {
+                            obj.messageOwner.deletionIntercepted = true;
                         }
                     }
                 }
-            });
-            getMessagesStorage().deletePushMessages(dialogId, ids);
-            ArrayList<Long> dialogIds = getMessagesStorage().markMessagesAsDeleted(dialogId, ids, false, true, 0, 0);
-            getMessagesStorage().updateDialogsWithDeletedMessages(dialogId, channelId, ids, dialogIds, false);
+            }
+            getNotificationCenter().postNotificationName(NotificationCenter.messagesDeletionIntercepted, dialogId, ids);
+            LongSparseArray<ArrayList<Integer>> deletedNotifications = new LongSparseArray<>();
+            deletedNotifications.put(channelDeletion ? dialogId : 0, ids);
+            getNotificationsController().removeDeletedMessagesFromNotifications(deletedNotifications, false);
         });
     }
 
@@ -18280,7 +18501,6 @@ public class MessagesController extends BaseController implements NotificationCe
         LongSparseIntArray markAsReadMessagesOutboxFinal = markAsReadMessagesOutbox;
         LongSparseArray<ArrayList<Integer>> markContentAsReadMessagesFinal = markContentAsReadMessages;
         SparseIntArray markAsReadEncryptedFinal = markAsReadEncrypted;
-        LongSparseArray<ArrayList<Integer>> deletedMessagesFinal = deletedMessages;
         LongSparseArray<ArrayList<Integer>> deletedQuickRepliesMessagesFinal = deletedQuickReplyMessages;
         LongSparseArray<ArrayList<Integer>> scheduledDeletedMessagesFinal = scheduledDeletedMessages;
         LongSparseIntArray clearHistoryMessagesFinal = clearHistoryMessages;
@@ -18366,44 +18586,6 @@ public class MessagesController extends BaseController implements NotificationCe
                     getNotificationCenter().postNotificationName(NotificationCenter.messagesReadContent, key, value);
                 }
             }
-            if (deletedMessagesFinal != null) {
-                for (int a = 0, size = deletedMessagesFinal.size(); a < size; a++) {
-                    long dialogId = deletedMessagesFinal.keyAt(a);
-                    ArrayList<Integer> arrayList = deletedMessagesFinal.valueAt(a);
-                    if (arrayList == null) {
-                        continue;
-                    }
-                    getNotificationCenter().postNotificationName(NotificationCenter.messagesDeleted, arrayList, -dialogId, false);
-                    if (dialogId == 0) {
-                        for (int b = 0, size2 = arrayList.size(); b < size2; b++) {
-                            Integer id = arrayList.get(b);
-                            MessageObject obj = dialogMessagesByIds.get(id);
-                            if (obj != null) {
-                                if (BuildVars.LOGS_ENABLED) {
-                                    FileLog.d("mark messages " + obj.getId() + " deleted");
-                                }
-                                obj.deleted = true;
-                            }
-                        }
-                    } else {
-                        ArrayList<MessageObject> objs = dialogMessage.get(dialogId);
-                        if (objs != null) {
-                            for (int i = 0; i < objs.size(); ++i) {
-                                MessageObject obj = objs.get(i);
-                                if (obj != null) {
-                                    for (int b = 0, size2 = arrayList.size(); b < size2; b++) {
-                                        if (obj.getId() == arrayList.get(b)) {
-                                            obj.deleted = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                getNotificationsController().removeDeletedMessagesFromNotifications(deletedMessagesFinal, false);
-            }
             if (deletedQuickRepliesMessagesFinal != null) {
                 for (int a = 0, size = deletedQuickRepliesMessagesFinal.size(); a < size; a++) {
                     long topicId = deletedQuickRepliesMessagesFinal.keyAt(a);
@@ -18426,22 +18608,6 @@ public class MessagesController extends BaseController implements NotificationCe
                 }
             }
             if (clearHistoryMessagesFinal != null) {
-                for (int a = 0, size = clearHistoryMessagesFinal.size(); a < size; a++) {
-                    long key = clearHistoryMessagesFinal.keyAt(a);
-                    int id = clearHistoryMessagesFinal.valueAt(a);
-                    long did = -key;
-                    getNotificationCenter().postNotificationName(NotificationCenter.historyCleared, did, id);
-                    ArrayList<MessageObject> objs = dialogMessage.get(did);
-                    if (objs != null) {
-                        for (int i = 0; i < objs.size(); ++i) {
-                            MessageObject obj = objs.get(i);
-                            if (obj != null && obj.getId() <= id) {
-                                obj.deleted = true;
-                                break;
-                            }
-                        }
-                    }
-                }
                 getNotificationsController().removeDeletedHisoryFromNotifications(clearHistoryMessagesFinal);
             }
             if (updateMask != 0) {
@@ -18479,10 +18645,8 @@ public class MessagesController extends BaseController implements NotificationCe
             for (int a = 0, size = deletedMessages.size(); a < size; a++) {
                 long key = deletedMessages.keyAt(a);
                 ArrayList<Integer> arrayList = deletedMessages.valueAt(a);
-                getMessagesStorage().getStorageQueue().postRunnable(() -> {
-                    ArrayList<Long> dialogIds = getMessagesStorage().markMessagesAsDeleted(key, arrayList, false, true, 0, 0);
-                    getMessagesStorage().updateDialogsWithDeletedMessages(key, -key, arrayList, dialogIds, false);
-                });
+                // Consume the update normally so pts advances, but retain cached messages.
+                interceptRemoteMessageDeletion(key, arrayList, key != 0);
             }
         }
         if (deletedQuickReplyMessages != null) {
@@ -18507,10 +18671,7 @@ public class MessagesController extends BaseController implements NotificationCe
             for (int a = 0, size = clearHistoryMessages.size(); a < size; a++) {
                 long key = clearHistoryMessages.keyAt(a);
                 int id = clearHistoryMessages.valueAt(a);
-                getMessagesStorage().getStorageQueue().postRunnable(() -> {
-                    ArrayList<Long> dialogIds = getMessagesStorage().markMessagesAsDeleted(key, id, false, true);
-                    getMessagesStorage().updateDialogsWithDeletedMessages(key, -key, new ArrayList<>(), dialogIds, false);
-                });
+                getMessagesStorage().markMessagesDeletionInterceptedUpTo(key, id);
             }
         }
         if (tasks != null) {

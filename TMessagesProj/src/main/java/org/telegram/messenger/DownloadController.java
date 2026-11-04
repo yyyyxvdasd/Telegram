@@ -77,6 +77,8 @@ public class DownloadController extends BaseController implements NotificationCe
 
     private LongSparseArray<Long> typingTimes = new LongSparseArray<>();
 
+    private long lastDownloadDate;
+    private int downloadListGeneration;
     public final ArrayList<MessageObject> downloadingFiles = new ArrayList<>();
     public final ArrayList<MessageObject> recentDownloadingFiles = new ArrayList<>();
     public final SparseArray<MessageObject> unviewedDownloads = new SparseArray<>();
@@ -817,7 +819,25 @@ public class DownloadController extends BaseController implements NotificationCe
         }
     }
 
-    protected void processDownloadObjects(int type, ArrayList<DownloadObject> objects) {
+    private volatile int automaticDownloadGeneration;
+
+    /** UI thread: remove pending auto-downloads before file cancellations notify observers. */
+    public void cancelAutomaticDownloadQueue(String protectedFileName, Utilities.Callback<ArrayList<String>> onComplete) {
+        automaticDownloadGeneration++;
+        for (String fileName : new ArrayList<>(downloadQueueKeys.keySet())) {
+            if (fileName.equals(protectedFileName) || FileLoader.isCurrentVideoDownload(currentAccount, fileName)) continue;
+            DownloadObject object = downloadQueueKeys.remove(fileName);
+            downloadQueuePairs.remove(new Pair<>(object.id, object.type));
+            photoDownloadQueue.remove(object);
+            audioDownloadQueue.remove(object);
+            videoDownloadQueue.remove(object);
+            documentDownloadQueue.remove(object);
+        }
+        getMessagesStorage().clearDownloadQueueExceptPlayingVideo(protectedFileName, onComplete);
+    }
+
+    protected void processDownloadObjects(int type, ArrayList<DownloadObject> objects, int generation) {
+        if (generation != automaticDownloadGeneration) return;
         if (objects.isEmpty()) {
             return;
         }
@@ -877,16 +897,16 @@ public class DownloadController extends BaseController implements NotificationCe
     protected void newDownloadObjectsAvailable(int downloadMask) {
         int mask = getCurrentDownloadMask();
         if ((mask & AUTODOWNLOAD_TYPE_PHOTO) != 0 && (downloadMask & AUTODOWNLOAD_TYPE_PHOTO) != 0 && photoDownloadQueue.isEmpty()) {
-            getMessagesStorage().getDownloadQueue(AUTODOWNLOAD_TYPE_PHOTO);
+            getMessagesStorage().getDownloadQueue(AUTODOWNLOAD_TYPE_PHOTO, automaticDownloadGeneration);
         }
         if ((mask & AUTODOWNLOAD_TYPE_AUDIO) != 0 && (downloadMask & AUTODOWNLOAD_TYPE_AUDIO) != 0 && audioDownloadQueue.isEmpty()) {
-            getMessagesStorage().getDownloadQueue(AUTODOWNLOAD_TYPE_AUDIO);
+            getMessagesStorage().getDownloadQueue(AUTODOWNLOAD_TYPE_AUDIO, automaticDownloadGeneration);
         }
         if ((mask & AUTODOWNLOAD_TYPE_VIDEO) != 0 && (downloadMask & AUTODOWNLOAD_TYPE_VIDEO) != 0 && videoDownloadQueue.isEmpty()) {
-            getMessagesStorage().getDownloadQueue(AUTODOWNLOAD_TYPE_VIDEO);
+            getMessagesStorage().getDownloadQueue(AUTODOWNLOAD_TYPE_VIDEO, automaticDownloadGeneration);
         }
         if ((mask & AUTODOWNLOAD_TYPE_DOCUMENT) != 0 && (downloadMask & AUTODOWNLOAD_TYPE_DOCUMENT) != 0 && documentDownloadQueue.isEmpty()) {
-            getMessagesStorage().getDownloadQueue(AUTODOWNLOAD_TYPE_DOCUMENT);
+            getMessagesStorage().getDownloadQueue(AUTODOWNLOAD_TYPE_DOCUMENT, automaticDownloadGeneration);
         }
     }
 
@@ -1127,66 +1147,78 @@ public class DownloadController extends BaseController implements NotificationCe
     }
 
 
-    public void startDownloadFile(TLRPC.Document document, MessageObject parentObject) {
-        if (parentObject == null) {
-            return;
-        }
-        TLRPC.Document parentDocument = parentObject.getDocument();
-        if (parentDocument == null) {
-            return;
-        }
-        AndroidUtilities.runOnUIThread(() -> {
-            if (parentDocument == null) {
-                return;
-            }
-            boolean contains = false;
+    private long nextDownloadDate() {
+        downloadListGeneration++;
+        lastDownloadDate = Math.max(System.currentTimeMillis(), lastDownloadDate + 1);
+        return lastDownloadDate;
+    }
 
-            for (int i = 0; i < recentDownloadingFiles.size(); i++) {
-                MessageObject messageObject = recentDownloadingFiles.get(i);
-                if (messageObject == null) {
-                    continue;
-                }
-                TLRPC.Document document1 = messageObject.getDocument();
-                if (document1 != null && document1.id == parentDocument.id) {
-                    contains = true;
+    private void saveDownloadingFile(MessageObject messageObject, int downloadState, long date) {
+        getMessagesStorage().getStorageQueue().postRunnable(() -> {
+            try {
+                NativeByteBuffer data = new NativeByteBuffer(messageObject.messageOwner.getObjectSize());
+                messageObject.messageOwner.serializeToStream(data);
+                SQLitePreparedStatement state = getMessagesStorage().getDatabase().executeFast(
+                        "REPLACE INTO downloading_documents(data, hash, id, state, date) VALUES(?, ?, ?, ?, ?)");
+                state.bindByteBuffer(1, data);
+                state.bindInteger(2, messageObject.getDocument().dc_id);
+                state.bindLong(3, messageObject.getDocument().id);
+                state.bindInteger(4, downloadState);
+                state.bindLong(5, date);
+                state.step();
+                state.dispose();
+                data.reuse();
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
+        });
+    }
+
+    public void startDownloadFile(TLRPC.Document document, MessageObject parentObject) {
+        startDownloadFile(document, parentObject, false);
+    }
+
+    /** markRecent is only for a new explicit request, never a queue/read refresh. */
+    public void startDownloadFile(TLRPC.Document document, MessageObject parentObject, boolean markRecent) {
+        if (parentObject == null || parentObject.getDocument() == null) return;
+        TLRPC.Document parentDocument = parentObject.getDocument();
+        AndroidUtilities.runOnUIThread(() -> {
+            MessageObject current = null;
+            for (MessageObject item : downloadingFiles) {
+                TLRPC.Document itemDocument = item.getDocument();
+                if (itemDocument != null && itemDocument.id == parentDocument.id && itemDocument.dc_id == parentDocument.dc_id) {
+                    current = item;
                     break;
                 }
             }
-
-            if (!contains) {
-                for (int i = 0; i < downloadingFiles.size(); i++) {
-                    MessageObject messageObject = downloadingFiles.get(i);
-                    if (messageObject == null) {
-                        continue;
-                    }
-                    TLRPC.Document document1 = messageObject.getDocument();
-                    if (document1 != null && document1.id == parentDocument.id) {
-                        contains = true;
+            if (current != null) {
+                if (markRecent) {
+                    current.downloadListDate = nextDownloadDate();
+                    downloadingFiles.remove(current);
+                    downloadingFiles.add(0, current);
+                    saveDownloadingFile(current, 0, current.downloadListDate);
+                }
+                parentObject.downloadListDate = current.downloadListDate;
+            } else {
+                MessageObject recent = null;
+                for (MessageObject item : recentDownloadingFiles) {
+                    TLRPC.Document itemDocument = item.getDocument();
+                    if (itemDocument != null && itemDocument.id == parentDocument.id && itemDocument.dc_id == parentDocument.dc_id) {
+                        recent = item;
                         break;
                     }
                 }
-            }
-            if (!contains) {
-                downloadingFiles.add(0, parentObject);
-                getMessagesStorage().getStorageQueue().postRunnable(() -> {
-                    try {
-                        NativeByteBuffer data = new NativeByteBuffer(parentObject.messageOwner.getObjectSize());
-                        parentObject.messageOwner.serializeToStream(data);
-
-                        SQLitePreparedStatement state = getMessagesStorage().getDatabase().executeFast("REPLACE INTO downloading_documents VALUES(?, ?, ?, ?, ?)");
-                        state.bindByteBuffer(1, data);
-                        state.bindInteger(2, parentObject.getDocument().dc_id);
-                        state.bindLong(3, parentObject.getDocument().id);
-                        state.bindLong(4, System.currentTimeMillis());
-                        state.bindInteger(4, 0);
-
-                        state.step();
-                        state.dispose();
-                        data.reuse();
-                    } catch (Exception e) {
-                        FileLog.e(e);
+                if (recent == null || markRecent) {
+                    if (recent != null) {
+                        recentDownloadingFiles.remove(recent);
+                        unviewedDownloads.remove(recent.getId());
                     }
-                });
+                    parentObject.downloadListDate = nextDownloadDate();
+                    downloadingFiles.add(0, parentObject);
+                    saveDownloadingFile(parentObject, 0, parentObject.downloadListDate);
+                } else {
+                    parentObject.downloadListDate = recent.downloadListDate;
+                }
             }
             getNotificationCenter().postNotificationName(NotificationCenter.onDownloadingFilesChanged);
         });
@@ -1208,6 +1240,8 @@ public class DownloadController extends BaseController implements NotificationCe
             }
 
             if (removed) {
+                final long completedDate = nextDownloadDate();
+                parentObject.downloadListDate = completedDate;
                 boolean contains = false;
                 for (int i = 0; i < recentDownloadingFiles.size(); i++) {
                     if (recentDownloadingFiles.get(i).getDocument() != null && recentDownloadingFiles.get(i).getDocument().id == document.id) {
@@ -1222,7 +1256,7 @@ public class DownloadController extends BaseController implements NotificationCe
                 getNotificationCenter().postNotificationName(NotificationCenter.onDownloadingFilesChanged);
                 getMessagesStorage().getStorageQueue().postRunnable(() -> {
                     try {
-                        String req = String.format(Locale.ENGLISH, "UPDATE downloading_documents SET state = 1, date = %d WHERE hash = %d AND id = %d", System.currentTimeMillis(), parentObject.getDocument().dc_id,  parentObject.getDocument().id);
+                        String req = String.format(Locale.ENGLISH, "UPDATE downloading_documents SET state = 1, date = %d WHERE hash = %d AND id = %d", completedDate, parentObject.getDocument().dc_id,  parentObject.getDocument().id);
                         getMessagesStorage().getDatabase().executeFast(req).stepThis().dispose();
                         SQLiteCursor cursor = getMessagesStorage().getDatabase().queryFinalized("SELECT COUNT(*) FROM downloading_documents WHERE state = 1");
                         int count = 0;
@@ -1285,6 +1319,7 @@ public class DownloadController extends BaseController implements NotificationCe
                 }
             }
             if (removed) {
+                downloadListGeneration++;
                 getNotificationCenter().postNotificationName(NotificationCenter.onDownloadingFilesChanged);
                 if (reason == 0) {
                     NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, Bulletin.TYPE_ERROR, LocaleController.formatString("MessageNotFound", R.string.MessageNotFound));
@@ -1344,12 +1379,13 @@ public class DownloadController extends BaseController implements NotificationCe
     }
 
     public void loadDownloadingFiles() {
+        final int generation = downloadListGeneration;
         getMessagesStorage().getStorageQueue().postRunnable(() -> {
             ArrayList<MessageObject> downloadingMessages = new ArrayList<>();
             ArrayList<MessageObject> recentlyDownloadedMessages = new ArrayList<>();
             ArrayList<MessageObject> newMessages = new ArrayList<>();
             try {
-                SQLiteCursor cursor2 = getMessagesStorage().getDatabase().queryFinalized("SELECT data, state FROM downloading_documents ORDER BY date DESC");
+                SQLiteCursor cursor2 = getMessagesStorage().getDatabase().queryFinalized("SELECT data, state, date, rowid FROM downloading_documents ORDER BY date DESC, rowid DESC");
                 while (cursor2.next()) {
                     NativeByteBuffer data = cursor2.byteBufferValue(0);
                     int state = cursor2.intValue(1);
@@ -1358,6 +1394,9 @@ public class DownloadController extends BaseController implements NotificationCe
                         if (message != null) {
                             message.readAttachPath(data, UserConfig.getInstance(currentAccount).clientUserId);
                             MessageObject messageObject = new MessageObject(currentAccount, message, false, false);
+                            long date = cursor2.longValue(2);
+                            // Older builds did not bind the date column; keep their insertion order.
+                            messageObject.downloadListDate = date > 0 ? date : cursor2.longValue(3);
                             newMessages.add(messageObject);
                             if (state == 0) {
                                 downloadingMessages.add(messageObject);
@@ -1376,14 +1415,22 @@ public class DownloadController extends BaseController implements NotificationCe
             getFileLoader().checkMediaExistance(downloadingMessages);
             getFileLoader().checkMediaExistance(recentlyDownloadedMessages);
 
-            AndroidUtilities.runOnUIThread(() -> {
-                downloadingFiles.clear();
-                downloadingFiles.addAll(downloadingMessages);
-
-                recentDownloadingFiles.clear();
-                recentDownloadingFiles.addAll(recentlyDownloadedMessages);
-            });
+            AndroidUtilities.runOnUIThread(() -> applyDownloadingFiles(generation, downloadingMessages, recentlyDownloadedMessages, newMessages));
         });
+    }
+
+    private void applyDownloadingFiles(int generation, ArrayList<MessageObject> downloadingMessages,
+            ArrayList<MessageObject> recentlyDownloadedMessages, ArrayList<MessageObject> newMessages) {
+        if (generation != downloadListGeneration) {
+            loadDownloadingFiles();
+            return;
+        }
+        for (MessageObject item : newMessages) lastDownloadDate = Math.max(lastDownloadDate, item.downloadListDate);
+        downloadingFiles.clear();
+        downloadingFiles.addAll(downloadingMessages);
+        recentDownloadingFiles.clear();
+        recentDownloadingFiles.addAll(recentlyDownloadedMessages);
+        getNotificationCenter().postNotificationName(NotificationCenter.onDownloadingFilesChanged);
     }
 
     public void swapLoadingPriority(MessageObject o1, MessageObject o2) {
@@ -1405,6 +1452,7 @@ public class DownloadController extends BaseController implements NotificationCe
     }
 
     public void clearRecentDownloadedFiles() {
+        downloadListGeneration++;
         recentDownloadingFiles.clear();
         getNotificationCenter().postNotificationName(NotificationCenter.onDownloadingFilesChanged);
 
@@ -1418,6 +1466,7 @@ public class DownloadController extends BaseController implements NotificationCe
     }
 
     public void deleteRecentFiles(ArrayList<MessageObject> messageObjects) {
+        downloadListGeneration++;
         for (int i = 0; i < messageObjects.size(); i++) {
             boolean found = false;
             for (int j = 0; j < recentDownloadingFiles.size(); j++) {
@@ -1436,9 +1485,12 @@ public class DownloadController extends BaseController implements NotificationCe
                     }
                 }
             }
-            messageObjects.get(i).putInDownloadsStore = false;
-            FileLoader.getInstance(currentAccount).loadFile(messageObjects.get(i).getDocument(), messageObjects.get(i), FileLoader.PRIORITY_LOW, 0);
-            FileLoader.getInstance(currentAccount).cancelLoadFile(messageObjects.get(i).getDocument(), true);
+            MessageObject message = messageObjects.get(i);
+            message.putInDownloadsStore = false;
+            message.mediaExists = false;
+            message.attachPathExists = false;
+            unviewedDownloads.remove(message.getId());
+            FileLoader.getInstance(currentAccount).cancelLoadFile(message.getDocument(), true);
         }
         getNotificationCenter().postNotificationName(NotificationCenter.onDownloadingFilesChanged);
         getMessagesStorage().getStorageQueue().postRunnable(() -> {
@@ -1450,12 +1502,6 @@ public class DownloadController extends BaseController implements NotificationCe
                     state.bindLong(2, messageObjects.get(i).getDocument().id);
                     state.step();
 
-                    try {
-                        File file = FileLoader.getInstance(currentAccount).getPathToMessage(messageObjects.get(i).messageOwner);
-                        file.delete();
-                    } catch (Exception e) {
-                        FileLog.e(e);
-                    }
                 }
                 state.dispose();
             } catch (Exception e) {

@@ -161,6 +161,8 @@ public class MessageObject {
     public boolean isReactionPush;
     public boolean isStoryPush, isStoryMentionPush, isStoryPushHidden;
     public boolean putInDownloadsStore;
+    /** Download task/completion time, persisted by DownloadController rather than message serialization. */
+    public long downloadListDate;
     public boolean isDownloadingFile;
     public boolean forcePlayEffect;
     private int isRoundVideoCached;
@@ -479,6 +481,29 @@ public class MessageObject {
 
     public boolean hasMediaSpoilers() {
         return !isRepostPreview && (messageOwner.media != null && messageOwner.media.spoiler || needDrawBluredPreview());
+    }
+
+    /** Display optional media spoilers revealed, while retaining required blurred previews. */
+    public boolean shouldDrawMediaSpoilers() {
+        return hasMediaSpoilers() && needDrawBluredPreview();
+    }
+
+    /** Keep rendering the received message payload instead of platform restriction text. */
+    public String getDisplayRestrictionReason() {
+        return null;
+    }
+
+    public int getInterceptionFlags() {
+        int flags = messageOwner.deletionIntercepted ? 1 : 0;
+        if (messageOwner.restriction_reason != null) {
+            for (TLRPC.TL_restrictionReason reason : messageOwner.restriction_reason) {
+                if ("all".equals(reason.platform) || "android".equals(reason.platform)) {
+                    flags |= 2;
+                    break;
+                }
+            }
+        }
+        return flags;
     }
 
     public boolean shouldDrawReactions() {
@@ -4591,7 +4616,7 @@ public class MessageObject {
             }
         } else {
             isRestrictedMessage = false;
-            String restrictionReason = MessagesController.getRestrictionReason(messageOwner.restriction_reason);
+            String restrictionReason = getDisplayRestrictionReason();
             if (!TextUtils.isEmpty(restrictionReason)) {
                 messageText = restrictionReason;
                 isRestrictedMessage = true;

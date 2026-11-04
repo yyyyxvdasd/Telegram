@@ -152,7 +152,7 @@ public class PinchToZoomHelper {
         if (!isSimple) {
             parentView.addView(overlayView);
 
-            hasMediaSpoiler = messageObject != null && messageObject.hasMediaSpoilers() && !messageObject.isMediaSpoilersRevealed;
+            hasMediaSpoiler = messageObject != null && messageObject.shouldDrawMediaSpoilers() && !messageObject.isMediaSpoilersRevealed;
             if (hasMediaSpoiler) {
                 if (mediaSpoilerEffect2 == null && SpoilerEffect2.supports()) {
                     mediaSpoilerEffect2 = SpoilerEffect2.getInstance(overlayView);

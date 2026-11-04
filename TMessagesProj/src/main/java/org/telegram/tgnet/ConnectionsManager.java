@@ -19,6 +19,7 @@ import com.google.firebase.remoteconfig.FirebaseRemoteConfig;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.telegram.custom.download.DownloadTrafficAudit;
 import org.telegram.messenger.AccountInstance;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
@@ -100,6 +101,8 @@ public class ConnectionsManager extends BaseController {
     public final static int RequestFlagNeedQuickAck = 128;
     public final static int RequestFlagDoNotWaitFloodWait = 1024;
     public final static int RequestFlagListenAfterCancel = 2048;
+    // Local diagnostic notification only; does not change priority or request quick acknowledgements.
+    public final static int RequestFlagObserveNativeDispatch = 4096;
 
     public final static int ConnectionStateConnecting = 1;
     public final static int ConnectionStateWaitingForNetwork = 2;
@@ -330,8 +333,13 @@ public class ConnectionsManager extends BaseController {
     }
 
     public int sendRequestSync(final TLObject object, final RequestDelegate onComplete, final QuickAckDelegate onQuickAck, final WriteToSocketDelegate onWriteToSocket, final int flags, final int datacenterId, final int connectionType, final boolean immediate) {
+        return sendRequestSync(object, onComplete, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, null);
+    }
+
+    /** Optional per-request client timing; existing callers keep the original callback path. */
+    public int sendRequestSync(final TLObject object, final RequestDelegate onComplete, final QuickAckDelegate onQuickAck, final WriteToSocketDelegate onWriteToSocket, final int flags, final int datacenterId, final int connectionType, final boolean immediate, final RequestTiming timing) {
         final int requestToken = lastRequestToken.getAndIncrement();
-        sendRequestInternal(object, onComplete, null, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken);
+        sendRequestInternal(object, onComplete, null, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken, timing);
         return requestToken;
     }
 
@@ -344,6 +352,10 @@ public class ConnectionsManager extends BaseController {
     }
 
     private void sendRequestInternal(TLObject object, RequestDelegate onComplete, RequestDelegateTimestamp onCompleteTimestamp, QuickAckDelegate onQuickAck, WriteToSocketDelegate onWriteToSocket, int flags, int datacenterId, int connectionType, boolean immediate, int requestToken) {
+        sendRequestInternal(object, onComplete, onCompleteTimestamp, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken, null);
+    }
+
+    private void sendRequestInternal(TLObject object, RequestDelegate onComplete, RequestDelegateTimestamp onCompleteTimestamp, QuickAckDelegate onQuickAck, WriteToSocketDelegate onWriteToSocket, int flags, int datacenterId, int connectionType, boolean immediate, int requestToken, RequestTiming timing) {
         if (BuildVars.LOGS_ENABLED) {
             FileLog.d("send request " + object + " with token = " + requestToken);
         }
@@ -358,6 +370,7 @@ public class ConnectionsManager extends BaseController {
             }
             long finalStartRequestTime = startRequestTime;
             listen(requestToken, (response, errorCode, errorText, networkType, timestamp, requestMsgId) -> {
+                if (timing != null) timing.responseReceived(SystemClock.elapsedRealtime(), networkType);
                 try {
                     TLObject resp = null;
                     TLRPC.TL_error error = null;
@@ -368,6 +381,7 @@ public class ConnectionsManager extends BaseController {
                         try {
                             resp = object.deserializeResponse(buff, buff.readInt32(true), true);
                         } catch (Exception e2) {
+                            if (timing != null) timing.decodingFailed(SystemClock.elapsedRealtime());
                             if (BuildVars.DEBUG_PRIVATE_VERSION) {
                                 throw e2;
                             }
@@ -399,7 +413,9 @@ public class ConnectionsManager extends BaseController {
                     FileLog.dumpResponseAndRequest(currentAccount, object, resp, error, requestMsgId, finalStartRequestTime, requestToken);
                     final TLObject finalResponse = resp;
                     final TLRPC.TL_error finalError = error;
+                    if (timing != null) timing.stageQueued(SystemClock.elapsedRealtime());
                     Utilities.stageQueue.postRunnable(() -> {
+                        if (timing != null) timing.callbackStarted(SystemClock.elapsedRealtime());
                         if (onComplete != null) {
                             onComplete.run(finalResponse, finalError);
                         } else if (onCompleteTimestamp != null) {
@@ -412,8 +428,11 @@ public class ConnectionsManager extends BaseController {
                 } catch (Exception e) {
                     FileLog.e(e);
                 }
-            }, onQuickAck, onWriteToSocket);
-            native_sendRequest(currentAccount, buffer.address, flags, datacenterId, connectionType, immediate, requestToken);
+            }, onQuickAck, timing == null ? onWriteToSocket : () -> {
+                timing.dispatched(SystemClock.elapsedRealtime());
+                if (onWriteToSocket != null) onWriteToSocket.run();
+            });
+            native_sendRequest(currentAccount, buffer.address, timing == null ? flags : flags | RequestFlagObserveNativeDispatch, datacenterId, connectionType, immediate, requestToken);
         } catch (Exception e) {
             FileLog.e(e);
         }
@@ -775,6 +794,7 @@ public class ConnectionsManager extends BaseController {
     }
 
     public static void onBytesSent(int amount, int networkType, final int currentAccount) {
+        DownloadTrafficAudit.onNativeBytes(currentAccount, amount, true);
         try {
             AccountInstance.getInstance(currentAccount).getStatsController().incrementSentBytesCount(networkType, StatsController.TYPE_TOTAL, amount);
         } catch (Exception e) {
@@ -854,6 +874,7 @@ public class ConnectionsManager extends BaseController {
     }
 
     public static void onBytesReceived(int amount, int networkType, final int currentAccount) {
+        DownloadTrafficAudit.onNativeBytes(currentAccount, amount, false);
         try {
             StatsController.getInstance(currentAccount).incrementReceivedBytesCount(networkType, StatsController.TYPE_TOTAL, amount);
         } catch (Exception e) {

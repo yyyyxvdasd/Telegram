@@ -2468,6 +2468,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
         getNotificationCenter().addObserver(this, NotificationCenter.didLoadSendAsPeers);
         getNotificationCenter().addObserver(this, NotificationCenter.closeChats);
         getNotificationCenter().addObserver(this, NotificationCenter.messagesDeleted);
+        getNotificationCenter().addObserver(this, NotificationCenter.messagesDeletionIntercepted);
         getNotificationCenter().addObserver(this, NotificationCenter.historyCleared);
         getNotificationCenter().addObserver(this, NotificationCenter.messageReceivedByServer);
         getNotificationCenter().addObserver(this, NotificationCenter.messageReceivedByAck);
@@ -2840,6 +2841,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
         getNotificationCenter().removeObserver(this, NotificationCenter.commentsRead);
         getNotificationCenter().removeObserver(this, NotificationCenter.changeRepliesCounter);
         getNotificationCenter().removeObserver(this, NotificationCenter.messagesDeleted);
+        getNotificationCenter().removeObserver(this, NotificationCenter.messagesDeletionIntercepted);
         getNotificationCenter().removeObserver(this, NotificationCenter.historyCleared);
         getNotificationCenter().removeObserver(this, NotificationCenter.messageReceivedByServer);
         getNotificationCenter().removeObserver(this, NotificationCenter.messageReceivedByAck);
@@ -3858,7 +3860,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
             closeTopicItem.setVisibility(currentChat != null && ChatObject.canManageTopic(currentAccount, currentChat, forumTopic) && forumTopic != null && !forumTopic.closed ? View.VISIBLE : View.GONE);
         }
         if (headerItem != null) {
-            headerItem.lazilyAddSubItem(archive, R.drawable.msg_archive, "归档");
+            headerItem.lazilyAddSubItem(archive, R.drawable.msg_archive, "归档并置顶");
             headerItem.lazilyAddSubItem(custom_btn, R.drawable.msg_mini_bomb, "自定义按钮");
             headerItem.lazilyAddSubItem(cancel_download, R.drawable.msg_close, "取消下载");
         }
@@ -13131,7 +13133,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
                     messagePreviewParams = null;
                 }
                 fieldPanelShown = 2;
-                String restrictionReason = MessagesController.getRestrictionReason(messageObjectToReply.messageOwner.restriction_reason);
+                String restrictionReason = messageObjectToReply.getDisplayRestrictionReason();
                 chatActivityEnterView.setForceShowSendButton(false, false);
                 CharSequence name = null;
                 if (messageObjectToReply.isForwarded() && messageObjectToReply.getDialogId() != dialog_id) {
@@ -13479,7 +13481,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
             TLRPC.PhotoSize photoSize = null;
             TLRPC.PhotoSize thumbPhotoSize = null;
             TLObject photoSizeObject = null;
-            if (thumbMediaMessageObject != null && TextUtils.isEmpty(MessagesController.getRestrictionReason(thumbMediaMessageObject.messageOwner.restriction_reason))) {
+            if (thumbMediaMessageObject != null && TextUtils.isEmpty(thumbMediaMessageObject.getDisplayRestrictionReason())) {
                 photoSize = FileLoader.getClosestPhotoSizeWithSize(thumbMediaMessageObject.photoThumbs2, 320);
                 thumbPhotoSize = FileLoader.getClosestPhotoSizeWithSize(thumbMediaMessageObject.photoThumbs2, AndroidUtilities.dp(40));
                 photoSizeObject = thumbMediaMessageObject.photoThumbsObject2;
@@ -13516,7 +13518,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
                 replyImageLocation = photoSize;
                 replyImageThumbLocation = thumbPhotoSize;
                 replyImageLocationObject = photoSizeObject;
-                replyImageHasMediaSpoiler = thumbMediaMessageObject.hasMediaSpoilers();
+                replyImageHasMediaSpoiler = thumbMediaMessageObject.shouldDrawMediaSpoilers();
                 replyImageView.setImage(ImageLocation.getForObject(replyImageLocation, photoSizeObject), replyImageHasMediaSpoiler ? "5_5_b" : "50_50", ImageLocation.getForObject(thumbPhotoSize, photoSizeObject), replyImageHasMediaSpoiler ? "5_5_b" : "50_50_b", null, size, cacheType, thumbMediaMessageObject);
                 replyImageView.setVisibility(View.VISIBLE);
                 layoutParams1.leftMargin = layoutParams2.leftMargin = layoutParams3.leftMargin = AndroidUtilities.dp(96);
@@ -13871,6 +13873,18 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
         }
     }
 
+    private void setChatCoverLoadingPaused(boolean paused) {
+        if (chatListView != null) {
+            for (int i = 0; i < chatListView.getChildCount(); i++) {
+                View child = chatListView.getChildAt(i);
+                if (child instanceof ChatMessageCell) {
+                    ((ChatMessageCell) child).setCoverLoadingPaused(paused);
+                }
+            }
+        }
+        invalidateMessagesVisiblePart();
+    }
+
     private Integer findClosest(ArrayList<Integer> arrayList, int target, int[] index) {
         if (arrayList.isEmpty()) {
             return 0;
@@ -13958,8 +13972,6 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
         int maxAdapterPosition = -1;
         int minAdapterPosition = -1;
 
-        boolean blurEnabled = SharedConfig.chatBlurEnabled() && Color.alpha(Theme.getColor(Theme.key_chat_BlurAlpha)) != 255;
-
         MessageObject messageStarter = isTopic ? topicStarterMessageObject : threadMessageObject;
 
         float clipTopFinal = clipTop - chatListViewPaddingVisibleOffset;
@@ -13991,11 +14003,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
 
             if (bottom <= clipTopFinal || top > clipBottomFinal) {
                 if (messageCell != null) {
-                    if (blurEnabled) {
-                        messageCell.setVisibleOnScreen(false, 0, 0);
-                    } else {
-                        messageCell.setVisibleOnScreen(true, 0, 0);
-                    }
+                    messageCell.setVisibleOnScreen(false, 0, 0);
                 }
                 continue;
             }
@@ -19394,6 +19402,19 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
             if (updated && chatAdapter != null) {
                 chatAdapter.notifyDataSetChanged(false);
             }
+        } else if (id == NotificationCenter.messagesDeletionIntercepted) {
+            if (chatMode == MODE_SCHEDULED || chatMode == MODE_QUICK_REPLIES) {
+                return;
+            }
+            long sourceDialogId = (Long) args[0];
+            ArrayList<Integer> ids = (ArrayList<Integer>) args[1];
+            for (MessageObject message : messages) {
+                boolean matchesDialog = sourceDialogId == 0 ? MessageObject.getChannelId(message.messageOwner) == 0 : message.getDialogId() == sourceDialogId;
+                if (matchesDialog && ids.contains(message.getId())) {
+                    message.messageOwner.deletionIntercepted = true;
+                }
+            }
+            updateVisibleRows(true);
         } else if (id == NotificationCenter.messagesDeleted) {
             boolean scheduled = (Boolean) args[2];
             if (scheduled != (chatMode == MODE_SCHEDULED)) {
@@ -24804,7 +24825,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
                     } else {
                         pinnedMessageImageView[1].setRoundRadius(AndroidUtilities.dp(2));
                     }
-                    pinnedImageHasBlur = pinnedMessageObject.hasMediaSpoilers();
+                    pinnedImageHasBlur = pinnedMessageObject.shouldDrawMediaSpoilers();
                     pinnedImageSize = size;
                     pinnedImageCacheType = cacheType;
                     pinnedImageLocation = photoSize;
@@ -25983,6 +26004,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
         }
 
         paused = false;
+        setChatCoverLoadingPaused(false);
         pausedOnLastMessage = false;
         checkScrollForLoad(false);
         if (wasPaused) {
@@ -26063,6 +26085,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
         getMessagesController().markDialogAsReadNow(dialog_id, replyId);
         MediaController.getInstance().stopRaiseToEarSensors(this, true, true);
         paused = true;
+        setChatCoverLoadingPaused(true);
         wasPaused = true;
         if (chatMode == 0) {
             getNotificationsController().setOpenedDialogId(0, 0);
@@ -26724,7 +26747,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
         if (messageObject == null) {
             return null;
         }
-        String restrictionReason = MessagesController.getRestrictionReason(messageObject.messageOwner.restriction_reason);
+        String restrictionReason = messageObject.getDisplayRestrictionReason();
         if (!TextUtils.isEmpty(restrictionReason)) {
             return restrictionReason;
         }
@@ -29167,7 +29190,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
                 }
             }
         }
-        String restrictionReason = MessagesController.getRestrictionReason(messageObject.messageOwner.restriction_reason);
+        String restrictionReason = messageObject.getDisplayRestrictionReason();
         if (!TextUtils.isEmpty(restrictionReason)) {
             str.append(restrictionReason);
         } else if (messageObject.caption != null) {
@@ -32003,7 +32026,9 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
                 }
                 ChatMessageCell chatMessageCell = (ChatMessageCell) view;
                 chatMessageCell.setResourcesProvider(themeDelegate);
-                chatMessageCell.shouldCheckVisibleOnScreen = false;
+                chatMessageCell.shouldCheckVisibleOnScreen = true;
+                chatMessageCell.setVisibleOnScreen(false, 0, 0);
+                chatMessageCell.setCoverLoadingPaused(paused);
                 chatMessageCell.setDelegate(new ChatMessageCellDelegate());
                 if (currentEncryptedChat == null) {
                     chatMessageCell.setAllowAssistant(true);
@@ -32793,6 +32818,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
             }
             if (holder.itemView instanceof ChatMessageCell) {
                 final ChatMessageCell messageCell = (ChatMessageCell) holder.itemView;
+                messageCell.setCoverLoadingPaused(paused);
                 MessageObject message = messageCell.getMessageObject();
                 messageCell.showHintButton(true, false, -1);
                 if (hintMessageObject != null && hintMessageObject.equals(message)) {

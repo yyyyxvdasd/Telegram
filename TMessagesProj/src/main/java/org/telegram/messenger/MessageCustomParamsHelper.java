@@ -15,6 +15,7 @@ public class MessageCustomParamsHelper {
                 !message.voiceTranscriptionForce &&
                 message.voiceTranscriptionId == 0 &&
                 !message.premiumEffectWasPlayed &&
+                !message.deletionIntercepted &&
                 message.originalLanguage == null &&
                 message.translatedToLanguage == null &&
                 message.translatedText == null;
@@ -28,6 +29,7 @@ public class MessageCustomParamsHelper {
         toMessage.voiceTranscriptionRated = fromMessage.voiceTranscriptionRated;
         toMessage.voiceTranscriptionId = fromMessage.voiceTranscriptionId;
         toMessage.premiumEffectWasPlayed = fromMessage.premiumEffectWasPlayed;
+        toMessage.deletionIntercepted |= fromMessage.deletionIntercepted;
         toMessage.originalLanguage = fromMessage.originalLanguage;
         toMessage.translatedToLanguage = fromMessage.translatedToLanguage;
         toMessage.translatedText = fromMessage.translatedText;
@@ -79,6 +81,7 @@ public class MessageCustomParamsHelper {
             flags += message.originalLanguage != null ? 4 : 0;
             flags += message.translatedToLanguage != null ? 8 : 0;
             flags += message.translatedText != null ? 16 : 0;
+            flags += message.deletionIntercepted ? 32 : 0;
         }
 
         @Override
@@ -114,6 +117,7 @@ public class MessageCustomParamsHelper {
                 message.voiceTranscription = stream.readString(exception);
             }
             message.voiceTranscriptionForce = (flags & 2) != 0;
+            message.deletionIntercepted |= (flags & 32) != 0;
             message.voiceTranscriptionOpen = stream.readBool(exception);
             message.voiceTranscriptionFinal = stream.readBool(exception);
             message.voiceTranscriptionRated = stream.readBool(exception);

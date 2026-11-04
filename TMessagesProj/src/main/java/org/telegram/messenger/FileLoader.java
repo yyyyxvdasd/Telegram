@@ -8,6 +8,9 @@
 
 package org.telegram.messenger;
 
+import org.telegram.custom.download.DownloadBenchmark;
+import org.telegram.custom.download.DownloadTrafficAudit;
+
 import android.text.TextUtils;
 import android.util.SparseArray;
 
@@ -15,6 +18,7 @@ import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_stories;
 import org.telegram.ui.LaunchActivity;
+import org.telegram.ui.Storage.CacheModel;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -23,6 +27,7 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -37,7 +42,241 @@ public class FileLoader extends BaseController {
     public static final int PRIORITY_NORMAL = 1;
     public static final int PRIORITY_LOW = 0;
 
+    private static final class VideoPlaybackDownload {
+        final Object owner;
+        final int account;
+        final String fileName;
+        volatile boolean buffering = true;
+        volatile long initialPositionMs;
+
+        VideoPlaybackDownload(Object owner, int account, String fileName) {
+            this.owner = owner;
+            this.account = account;
+            this.fileName = fileName;
+        }
+    }
+
+    private static volatile VideoPlaybackDownload videoPlaybackDownload;
+
+    private static final class RetainedDownloadTarget {
+        final int account;
+        final String fileName;
+        volatile boolean stopped;
+        RetainedDownloadTarget(int account, String fileName) { this.account = account; this.fileName = fileName; }
+    }
+    private static volatile RetainedDownloadTarget retainedDownloadTarget;
+
+    public static boolean hasRetainedDownloadTarget() { return retainedDownloadTarget != null; }
+
+    public static boolean isRetainedDownloadTarget(int account, String fileName) {
+        RetainedDownloadTarget target = retainedDownloadTarget;
+        return target != null && target.account == account && target.fileName != null && target.fileName.equals(fileName);
+    }
+
+    public static boolean isRetainedDownloadTargetStopped(int account, String fileName) {
+        RetainedDownloadTarget target = retainedDownloadTarget;
+        return target != null && target.stopped && target.account == account && target.fileName != null && target.fileName.equals(fileName);
+    }
+
+    public static synchronized void stopRetainedDownloadTargetForUser(int account, String fileName) {
+        RetainedDownloadTarget target = retainedDownloadTarget;
+        if (target != null && target.account == account && target.fileName != null && target.fileName.equals(fileName)) {
+            target.stopped = true;
+            DownloadTrafficAudit.event("retained_target_stopped", account, fileName, "automaticRestart=blocked");
+        }
+    }
+
+    /** An explicit list/download action can change focus after playback; automatic loads cannot. */
+    public static synchronized void selectDownloadTargetForUser(int account, String fileName) {
+        if (videoPlaybackDownload != null || retainedDownloadTarget == null || fileName == null) return;
+        retainedDownloadTarget = new RetainedDownloadTarget(account, fileName);
+        DownloadTrafficAudit.event("retained_target_selected", account, fileName, "source=user");
+        ImageLoader.onVideoPlaybackDownloadChanged();
+        recheckDownloadQueues();
+    }
+
+    /** Only the existing explicit Resume All action releases the post-playback restriction. */
+    public static synchronized void clearRetainedDownloadTargetForUser() {
+        if (videoPlaybackDownload != null) return;
+        retainedDownloadTarget = null;
+        ImageLoader.onVideoPlaybackDownloadChanged();
+        recheckDownloadQueues();
+    }
+
+    private static final class VisibleCoverDownload {
+        final int account;
+        final String fileName;
+
+        VisibleCoverDownload(int account, String fileName) {
+            this.account = account;
+            this.fileName = fileName;
+        }
+    }
+
+    private static final ConcurrentHashMap<Object, VisibleCoverDownload> visibleCoverDownloads = new ConcurrentHashMap<>();
+
+    public static void setVisibleCoverDownload(Object owner, int account, String fileName, boolean active) {
+        boolean changed;
+        if (active && fileName != null) {
+            VisibleCoverDownload old = visibleCoverDownloads.put(owner, new VisibleCoverDownload(account, fileName));
+            changed = old == null || old.account != account || !old.fileName.equals(fileName);
+        } else {
+            changed = visibleCoverDownloads.remove(owner) != null;
+        }
+        if (changed) {
+            recheckDownloadQueues();
+            ImageLoader.onVideoPlaybackDownloadChanged();
+        }
+    }
+
+    public static boolean hasVisibleCoverDownloads() {
+        return !visibleCoverDownloads.isEmpty();
+    }
+
+    public static boolean isVisibleCoverDownload(Object owner) {
+        return visibleCoverDownloads.containsKey(owner);
+    }
+
+    public static boolean isBackgroundDownloadAllowed() {
+        return videoPlaybackDownload == null && retainedDownloadTarget == null && visibleCoverDownloads.isEmpty();
+    }
+
+    public static synchronized void setVideoPlaybackDownload(Object owner, int account, String fileName) {
+        releasePlaybackSeekBarrier(videoPlaybackDownload);
+        videoPlaybackDownload = new VideoPlaybackDownload(owner, account, fileName);
+        retainedDownloadTarget = new RetainedDownloadTarget(account, fileName);
+        DownloadTrafficAudit.onPlaybackChanged(account, fileName, true);
+        DownloadBenchmark.onPlaybackStarted(owner, account, fileName);
+        ImageLoader.onVideoPlaybackDownloadChanged();
+        recheckDownloadQueues();
+    }
+
+    public static synchronized void clearVideoPlaybackDownload(Object owner) {
+        VideoPlaybackDownload playback = videoPlaybackDownload;
+        if (playback != null && playback.owner == owner) {
+            releasePlaybackSeekBarrier(playback);
+            videoPlaybackDownload = null;
+            DownloadTrafficAudit.event("retained_video_after_playback", playback.account, playback.fileName, "otherTasks=paused");
+            DownloadTrafficAudit.onPlaybackChanged(playback.account, playback.fileName, false);
+            DownloadBenchmark.onPlaybackStopped(owner);
+            ImageLoader.onVideoPlaybackDownloadChanged();
+            recheckDownloadQueues();
+        }
+    }
+
+    private static void releasePlaybackSeekBarrier(VideoPlaybackDownload playback) {
+        if (playback == null || playback.fileName == null || playback.account < 0 || playback.account >= Instance.length) return;
+        FileLoader loader = Instance[playback.account];
+        FileLoadOperation operation = loader == null ? null : loader.loadOperationPaths.get(playback.fileName);
+        if (operation != null) operation.releasePlaybackSeekBarrier();
+    }
+
+    public static boolean isVideoPlaybackActive() {
+        return videoPlaybackDownload != null;
+    }
+
+    public static void setVideoPlaybackBuffering(Object owner, boolean buffering) {
+        VideoPlaybackDownload playback = videoPlaybackDownload;
+        if (playback != null && playback.owner == owner) playback.buffering = buffering;
+    }
+
+    public static boolean isVideoPlaybackBuffering(int account, String fileName) {
+        VideoPlaybackDownload playback = videoPlaybackDownload;
+        return playback != null && playback.account == account && playback.fileName != null
+                && playback.fileName.equals(fileName) && playback.buffering;
+    }
+
+    public static boolean isDownloadAllowed(int account, String fileName) {
+        if (!visibleCoverDownloads.isEmpty()) {
+            for (VisibleCoverDownload cover : visibleCoverDownloads.values()) {
+                if (cover.account == account && cover.fileName.equals(fileName)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (isRetainedDownloadTargetStopped(account, fileName)) return false;
+        VideoPlaybackDownload playback = videoPlaybackDownload;
+        if (playback != null) return playback.account == account && playback.fileName != null && playback.fileName.equals(fileName);
+        RetainedDownloadTarget retained = retainedDownloadTarget;
+        return retained == null || retained.account == account && retained.fileName != null && retained.fileName.equals(fileName);
+    }
+
+    public static boolean isCurrentVideoDownload(int account, String fileName) {
+        VideoPlaybackDownload playback = videoPlaybackDownload;
+        return playback != null && playback.account == account && playback.fileName != null && playback.fileName.equals(fileName);
+    }
+
+    public static void onDownloadSettingsChanged() {
+        DownloadBenchmark.onSettingsChanged();
+        fileLoaderQueue.postRunnable(() -> {
+            for (FileLoader loader : Instance) {
+                if (loader != null) {
+                    for (FileLoadOperation operation : loader.loadOperationPaths.values()) {
+                        operation.updateDownloadSettings();
+                    }
+                }
+            }
+        });
+        recheckDownloadQueues();
+    }
+
+    public static void restartVideoDownloadBenchmark() {
+        VideoPlaybackDownload playback = videoPlaybackDownload;
+        if (playback != null) DownloadBenchmark.onPlaybackStarted(playback.owner, playback.account, playback.fileName);
+    }
+
+    private static void recheckDownloadQueues() {
+        fileLoaderQueue.postRunnable(() -> {
+            for (int account = 0; account < UserConfig.MAX_ACCOUNT_COUNT; account++) {
+                FileLoader loader = Instance[account];
+                if (loader != null) {
+                    for (int i = 0; i < loader.smallFilesQueue.length; i++) {
+                        loader.smallFilesQueue[i].checkLoadingOperations(true);
+                        loader.largeFilesQueue[i].checkLoadingOperations(true);
+                    }
+                }
+            }
+        });
+    }
+
     private int priorityIncreasePointer;
+
+    /** Copy registry on fileLoaderQueue, inspect request windows on stageQueue. */
+    public static void logDownloadAuditSnapshot() {
+        if (!DownloadTrafficAudit.isWatching()) return;
+        fileLoaderQueue.postRunnable(() -> {
+            ArrayList<FileLoadOperation> operations = new ArrayList<>();
+            for (FileLoader loader : Instance) {
+                if (loader == null) continue;
+                operations.addAll(loader.loadOperationPaths.values());
+                DownloadTrafficAudit.event("registry", loader.currentAccount, null,
+                        "native=" + loader.loadOperationPaths.size() + " ui=" + loader.loadOperationPathsUI.size());
+            }
+            Utilities.stageQueue.postRunnable(() -> {
+                int requests = 0, disallowed = 0, shown = 0;
+                long now = android.os.SystemClock.elapsedRealtime();
+                VideoPlaybackDownload playback = videoPlaybackDownload;
+                boolean hasPlaybackOperation = false;
+                for (FileLoadOperation operation : operations) {
+                    operation.auditDownloadAnomalies(now);
+                    if (playback != null && playback.fileName != null && operation.currentAccount == playback.account
+                            && playback.fileName.equals(operation.getFileName())) hasPlaybackOperation = true;
+                    int count = operation.getInFlightRequestCount();
+                    requests += count;
+                    if (!isDownloadAllowed(operation.currentAccount, operation.getFileName())) disallowed += count;
+                    if (count > 0 && shown++ < 16) DownloadTrafficAudit.event("inflight", operation.currentAccount,
+                            operation.getFileName(), operation.getDownloadAuditState());
+                }
+                if (playback == videoPlaybackDownload) DownloadTrafficAudit.onPlaybackOperationSnapshot(playback == null ? -1 : playback.account,
+                        playback == null ? null : playback.fileName, playback != null && playback.buffering,
+                        playback == null || isDownloadAllowed(playback.account, playback.fileName), hasPlaybackOperation);
+                DownloadTrafficAudit.event("snapshot", -1, null,
+                        "registered=" + operations.size() + " inflight=" + requests + " disallowedInflight=" + disallowed);
+            });
+        });
+    }
+
 
     private static Pattern sentPattern;
 
@@ -213,6 +452,7 @@ public class FileLoader extends BaseController {
     private int currentUploadSmallOperationsCount = 0;
 
 
+    private final ConcurrentHashMap<String, Integer> pendingFileDeletions = new ConcurrentHashMap<>();
     public final ConcurrentHashMap<String, FileLoadOperation> loadOperationPaths = new ConcurrentHashMap<>();
     public final ConcurrentHashMap<String, LoadOperationUIObject> loadOperationPathsUI = new ConcurrentHashMap<>(10, 1, 2);
     private HashMap<String, Long> uploadSizes = new HashMap<>();
@@ -602,6 +842,13 @@ public class FileLoader extends BaseController {
         } else {
             fileName = name;
         }
+        stopRetainedDownloadTargetForUser(currentAccount, fileName);
+        if (deleteFile) {
+            synchronized (pendingFileDeletions) {
+                Integer pending = pendingFileDeletions.get(fileName);
+                pendingFileDeletions.put(fileName, pending == null ? 1 : pending + 1);
+            }
+        }
         LoadOperationUIObject uiObject = loadOperationPathsUI.remove(fileName);
         Runnable runnable = uiObject != null ? uiObject.loadInternalRunnable : null;
         boolean removed = uiObject != null;
@@ -610,9 +857,37 @@ public class FileLoader extends BaseController {
         }
         fileLoaderQueue.postRunnable(() -> {
             FileLoadOperation operation = loadOperationPaths.remove(fileName);
-            if (operation != null) {
-                FileLoaderPriorityQueue queue = operation.getQueue();
-                queue.cancel(operation);
+            if (deleteFile) {
+                Runnable cleanFiles = () -> {
+                    try {
+                        ArrayList<File> files = getDownloadCacheFiles(fileName, document);
+                        if (operation != null) files.addAll(operation.getFilesForDeletion());
+                        int failed = deleteDownloadCacheFiles(files);
+                        DownloadTrafficAudit.event("delete_cache_complete", currentAccount, fileName,
+                                "candidates=" + files.size() + " failed=" + failed);
+                    } finally {
+                        fileLoaderQueue.postRunnable(() -> {
+                            boolean released = false;
+                            synchronized (pendingFileDeletions) {
+                                Integer pending = pendingFileDeletions.get(fileName);
+                                if (pending != null && pending > 1) pendingFileDeletions.put(fileName, pending - 1);
+                                else {
+                                    pendingFileDeletions.remove(fileName);
+                                    released = true;
+                                }
+                            }
+                            if (released) recheckDownloadQueues();
+                        });
+                    }
+                };
+                if (operation != null) {
+                    operation.getQueue().remove(operation);
+                    operation.cancelAndDelete(cleanFiles);
+                } else {
+                    FileLoadOperation.filesQueue.postRunnable(cleanFiles);
+                }
+            } else if (operation != null) {
+                operation.getQueue().cancel(operation);
             }
         });
         if (removed && document != null) {
@@ -620,6 +895,58 @@ public class FileLoader extends BaseController {
                 getNotificationCenter().postNotificationName(NotificationCenter.onDownloadingFilesChanged);
             });
         }
+    }
+
+    public static boolean isFileDeletionPending(int account, String fileName) {
+        FileLoader loader = account >= 0 && account < Instance.length ? Instance[account] : null;
+        return loader != null && fileName != null && loader.pendingFileDeletions.containsKey(fileName);
+    }
+
+    private ArrayList<File> getDownloadCacheFiles(String fileName, TLRPC.Document document) {
+        ArrayList<File> files = new ArrayList<>();
+        if (TextUtils.isEmpty(fileName) || !fileName.equals(new File(fileName).getName())) return files;
+        if (document != null && TextUtils.isEmpty(document.localPath)) files.add(getPathToAttach(document, false));
+        for (int type : new int[]{MEDIA_DIR_IMAGE, MEDIA_DIR_AUDIO, MEDIA_DIR_VIDEO, MEDIA_DIR_DOCUMENT, MEDIA_DIR_CACHE}) {
+            File directory = getDirectory(type);
+            if (directory == null) continue;
+            files.add(new File(directory, fileName));
+            files.add(new File(directory, fileName + ".enc"));
+            files.add(new File(directory, "q_" + fileName));
+        }
+        int dot = fileName.lastIndexOf('.');
+        String stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+        File cache = getDirectory(MEDIA_DIR_CACHE);
+        if (cache != null) {
+            files.add(new File(cache, "q_" + stem + ".jpg"));
+            for (String suffix : new String[]{".temp", ".temp.enc", ".temp.gz", ".temp.enc.gz", "_64.pt", "_64.preload", "_64.iv", "_64.iv.enc"}) {
+                files.add(new File(cache, stem + suffix));
+            }
+        }
+        File internal = getInternalCacheDir();
+        if (internal != null) files.add(new File(internal, fileName + ".enc.key"));
+        return files;
+    }
+
+    private int deleteDownloadCacheFiles(ArrayList<File> files) {
+        int failed = 0;
+        HashSet<File> visited = new HashSet<>();
+        ArrayList<CacheModel.FileInfo> removed = new ArrayList<>();
+        for (File file : files) {
+            if (file == null || !visited.add(file) || !file.isFile()) continue;
+            if (getFileDatabase().isLocallyCreated(file.getPath())) continue;
+            try {
+                if (file.delete()) removed.add(new CacheModel.FileInfo(file));
+                else {
+                    failed++;
+                    DownloadTrafficAudit.event("delete_cache_failed", currentAccount, file.getName(), "delete_returned_false=true");
+                }
+            } catch (Exception e) {
+                failed++;
+                FileLog.e(e);
+            }
+        }
+        if (!removed.isEmpty()) getFileDatabase().removeFiles(removed);
+        return failed;
     }
 
     public void changePriority(int priority, final TLRPC.Document document, final SecureDocument secureDocument, final WebFile webDocument, final TLRPC.FileLocation location, final String locationExt, String name) {
@@ -679,35 +1006,74 @@ public class FileLoader extends BaseController {
         }
     }
 
-    /**
-     * todo ysz 自定义
-     */
-    public int cancelLoadAllFilesCustom() {
-        for (String fileName : loadOperationPathsUI.keySet()) {
-            LoadOperationUIObject uiObject = loadOperationPathsUI.get(fileName);
-            Runnable runnable = uiObject != null ? uiObject.loadInternalRunnable : null;
-            boolean removed = uiObject != null;
-            if (runnable != null) {
-                fileLoaderQueue.cancelRunnable(runnable);
+    /** Cancel existing downloads across accounts; preserve only the current video. */
+    public static void cancelAllDownloads(Utilities.Callback2<Integer, Boolean> onComplete) {
+        AndroidUtilities.runOnUIThread(() -> {
+            final int cancelBatch = DownloadTrafficAudit.beginCancel();
+            final VideoPlaybackDownload protectedVideo = videoPlaybackDownload;
+            RetainedDownloadTarget retained = retainedDownloadTarget;
+            if (protectedVideo == null && retained != null) stopRetainedDownloadTargetForUser(retained.account, retained.fileName);
+            ArrayList<FileLoader> loaders = new ArrayList<>();
+            for (FileLoader loader : Instance) {
+                if (loader != null) loaders.add(loader);
             }
-            fileLoaderQueue.postRunnable(() -> {
-                FileLoadOperation operation = loadOperationPaths.remove(fileName);
-                if (operation != null) {
-                    FileLoaderPriorityQueue queue = operation.getQueue();
-                    queue.cancel(operation);
+            HashSet<String> cancelledFiles = new HashSet<>();
+            int[] remaining = {loaders.size() + 1};
+            int[] cancelledHttp = {0};
+            Runnable finishedPart = () -> {
+                if (--remaining[0] == 0) {
+                    DownloadTrafficAudit.event("cancel_complete", -1, null, "batch=" + cancelBatch
+                            + " uniqueNativeOrDb=" + cancelledFiles.size() + " http=" + cancelledHttp[0]
+                            + " preservedVideo=" + isVideoPlaybackActive());
+                    logDownloadAuditSnapshot();
+                    onComplete.run(cancelledFiles.size() + cancelledHttp[0], isVideoPlaybackActive());
                 }
-            });
-        }
-        fileLoaderQueue.postRunnable(() -> {
-            for (String fileName : loadOperationPaths.keySet()) {
-                FileLoadOperation operation = loadOperationPaths.remove(fileName);
-                if (operation != null) {
-                    FileLoaderPriorityQueue queue = operation.getQueue();
-                    queue.cancel(operation);
-                }
+            };
+            for (FileLoader loader : loaders) {
+                String protectedFile = protectedVideo != null && protectedVideo.account == loader.currentAccount ? protectedVideo.fileName : null;
+                loader.getDownloadController().cancelAutomaticDownloadQueue(protectedFile, files -> {
+                    DownloadTrafficAudit.event("cancel_auto_queue", loader.currentAccount, null, "batch=" + cancelBatch + " queuedRecords=" + files.size());
+                    for (String file : files) cancelledFiles.add(loader.currentAccount + ":" + file);
+                    finishedPart.run();
+                });
             }
+            ImageLoader.cancelAllDownloadTasks(protectedVideo != null ? protectedVideo.account : -1,
+                    protectedVideo != null ? protectedVideo.fileName : null, httpCount -> fileLoaderQueue.postRunnable(() -> {
+                HashSet<String> transfers = new HashSet<>();
+                for (FileLoader loader : loaders) {
+                    String protectedFile = protectedVideo != null && protectedVideo.account == loader.currentAccount ? protectedVideo.fileName : null;
+                    for (String file : loader.cancelRegisteredDownloads(protectedFile)) transfers.add(loader.currentAccount + ":" + file);
+                }
+                Utilities.stageQueue.postRunnable(() -> AndroidUtilities.runOnUIThread(() -> {
+                    cancelledFiles.addAll(transfers);
+                    cancelledHttp[0] = httpCount;
+                    finishedPart.run();
+                }));
+            }));
         });
-        return loadOperationPathsUI.size()+loadOperationPaths.size();
+    }
+
+    /** fileLoaderQueue only. UI and worker maps represent the same file task. */
+    private HashSet<String> cancelRegisteredDownloads(String protectedFileName) {
+        HashSet<String> names = new HashSet<>(loadOperationPathsUI.keySet());
+        names.addAll(loadOperationPaths.keySet());
+        HashSet<String> cancelled = new HashSet<>();
+        for (String fileName : names) {
+            if (fileName.equals(protectedFileName) || isCurrentVideoDownload(currentAccount, fileName)) continue;
+            LoadOperationUIObject uiObject = loadOperationPathsUI.remove(fileName);
+            Runnable pending = uiObject != null ? uiObject.loadInternalRunnable : null;
+            if (pending != null) fileLoaderQueue.cancelRunnable(pending);
+            FileLoadOperation operation = loadOperationPaths.remove(fileName);
+            if (operation != null) {
+                DownloadTrafficAudit.event("cancel_native", currentAccount, fileName, "active=" + operation.isActivelyDownloading() + " pendingRunnable=" + (pending != null));
+                operation.getQueue().remove(operation);
+                if (operation.cancelByUser() || pending != null) cancelled.add(fileName);
+            } else if (pending != null) {
+                DownloadTrafficAudit.event("cancel_queued", currentAccount, fileName, "pendingRunnable=true");
+                cancelled.add(fileName);
+            }
+        }
+        return cancelled;
     }
 
 
@@ -736,8 +1102,11 @@ public class FileLoader extends BaseController {
     public FileLoadOperation findLoadOperationByRequestToken(final int requestToken) {
         for (FileLoadOperation operation : loadOperationPaths.values()) {
             if (operation == null || operation.requestInfos == null) continue;
-            for (FileLoadOperation.RequestInfo requestInfo : operation.requestInfos) {
-                if (requestInfo.requestToken == requestToken) {
+            // Take a snapshot to avoid ConcurrentModificationException:
+            // requestInfos can be added/removed by download callbacks on another thread.
+            FileLoadOperation.RequestInfo[] snapshot = operation.requestInfos.toArray(new FileLoadOperation.RequestInfo[0]);
+            for (FileLoadOperation.RequestInfo requestInfo : snapshot) {
+                if (requestInfo != null && requestInfo.requestToken == requestToken) {
                     return operation;
                 }
             }
@@ -755,8 +1124,57 @@ public class FileLoader extends BaseController {
         return false;
     }
 
+    public static void setVideoPlaybackInitialPosition(Object owner, long positionMs) {
+        VideoPlaybackDownload playback = videoPlaybackDownload;
+        if (playback != null && playback.owner == owner) playback.initialPositionMs = Math.max(0, positionMs);
+    }
+
+    public static boolean isVideoPlaybackInitialProbe(int account, String fileName) {
+        VideoPlaybackDownload playback = videoPlaybackDownload;
+        return playback != null && playback.account == account && playback.fileName != null
+                && playback.fileName.equals(fileName) && playback.initialPositionMs > 0;
+    }
+
+    private static void finishInitialPlaybackPosition(VideoPlaybackDownload playback, String reason) {
+        if (videoPlaybackDownload != playback || playback.initialPositionMs <= 0) return;
+        playback.initialPositionMs = 0;
+        DownloadTrafficAudit.event("video_initial_target", playback.account, playback.fileName, reason);
+        FileLoadOperation operation = playback.fileName == null ? null : getInstance(playback.account).loadOperationPaths.get(playback.fileName);
+        if (operation != null) Utilities.stageQueue.postRunnable(operation::continueDownloadAfterProfileChange);
+    }
+
+    public static void onVideoPlaybackStreamOpen(int account, String fileName, long mediaTimeUs, long byteOffset) {
+        VideoPlaybackDownload playback = videoPlaybackDownload;
+        if (isVideoPlaybackInitialProbe(account, fileName) && mediaTimeUs > 0) {
+            finishInitialPlaybackPosition(playback, "mediaTimeUs=" + mediaTimeUs + " offset=" + byteOffset);
+        }
+    }
+
+    public static void onVideoPlaybackReady(Object owner) {
+        VideoPlaybackDownload playback = videoPlaybackDownload;
+        if (playback != null && playback.owner == owner) finishInitialPlaybackPosition(playback, "player_ready=true");
+    }
+
+    /** Called before ExoPlayer seeks; internal data-source reopen is not a seek. */
+    public Runnable onVideoPlaybackSeek(String fileName) {
+        if (!isCurrentVideoDownload(currentAccount, fileName)) return null;
+        FileLoadOperation operation = loadOperationPaths.get(fileName);
+        Runnable seekApplied = operation == null ? null : operation.onPlaybackSeek();
+        VideoPlaybackDownload playback = videoPlaybackDownload;
+        if (playback != null) playback.initialPositionMs = 0;
+        return seekApplied;
+    }
+
     public boolean isLoadingFile(final String fileName) {
         return fileName != null && loadOperationPathsUI.containsKey(fileName);
+    }
+
+    /** Active transfers, then queued tasks, then manually stopped tasks. */
+    public int getDownloadListPriority(String fileName) {
+        if (isRetainedDownloadTargetStopped(currentAccount, fileName)) return 2;
+        FileLoadOperation operation = fileName != null ? loadOperationPaths.get(fileName) : null;
+        if (operation != null && operation.isActivelyDownloading() && isDownloadAllowed(currentAccount, fileName)) return 0;
+        return isLoadingFile(fileName) ? 1 : 2;
     }
 
     public float getBufferedProgressFromPosition(final float position, final String fileName) {
@@ -804,6 +1222,11 @@ public class FileLoader extends BaseController {
 
 
     private FileLoadOperation loadFileInternal(final TLRPC.Document document, final SecureDocument secureDocument, final WebFile webDocument, TLRPC.TL_fileLocationToBeDeprecated location, final ImageLocation imageLocation, Object parentObject, final String locationExt, final long locationSize, int priority, FileLoadOperationStream stream, final long streamOffset, boolean streamPriority, final int cacheType) {
+        return loadFileInternal(document, secureDocument, webDocument, location, imageLocation, parentObject, locationExt, locationSize,
+                priority, stream, streamOffset, streamPriority, cacheType, null);
+    }
+
+    private FileLoadOperation loadFileInternal(final TLRPC.Document document, final SecureDocument secureDocument, final WebFile webDocument, TLRPC.TL_fileLocationToBeDeprecated location, final ImageLocation imageLocation, Object parentObject, final String locationExt, final long locationSize, int priority, FileLoadOperationStream stream, final long streamOffset, boolean streamPriority, final int cacheType, FileLoadOperation.PlaybackReadDemand demand) {
         String fileName;
         if (location != null) {
             fileName = getAttachFileName(location, locationExt);
@@ -841,7 +1264,8 @@ public class FileLoader extends BaseController {
                 operation.setIsPreloadVideoOperation(false);
             }
             operation.setForceRequest(priority > 0);
-            operation.setStream(stream, streamPriority, streamOffset);
+            if (demand == null) operation.setStream(stream, streamPriority, streamOffset);
+            else operation.setStream(stream, streamPriority, streamOffset, demand);
             boolean priorityChanged = false;
             if (operation.getPriority() != priority) {
                 priorityChanged = true;
@@ -1002,7 +1426,7 @@ public class FileLoader extends BaseController {
                 }
 
                 if (!operation.isPreloadVideoOperation()) {
-                    loadOperationPathsUI.remove(fileName);
+                    if (loadOperationPaths.get(fileName) == operation) loadOperationPathsUI.remove(fileName);
                     if (delegate != null) {
                         delegate.fileDidLoaded(fileName, finalFile, parentObject, finalType);
                     }
@@ -1013,7 +1437,12 @@ public class FileLoader extends BaseController {
 
             @Override
             public void didFailedLoadingFile(FileLoadOperation operation, int reason) {
-                loadOperationPathsUI.remove(fileName);
+                FileLoadOperation current = loadOperationPaths.get(fileName);
+                if (current != null && current != operation || current == null && loadOperationPathsUI.containsKey(fileName)) {
+                    checkDownloadQueue(operation, operation.getQueue());
+                    return;
+                }
+                if (current == operation) loadOperationPathsUI.remove(fileName);
                 checkDownloadQueue(operation, operation.getQueue());
                 if (delegate != null) {
                     delegate.fileDidFailedLoad(fileName, reason);
@@ -1051,12 +1480,15 @@ public class FileLoader extends BaseController {
         operation.setDelegate(fileLoadOperationDelegate);
 
         loadOperationPaths.put(finalFileName, operation);
+        DownloadTrafficAudit.event("operation_created", currentAccount, finalFileName, "stream=" + (stream != null)
+                + " preload=" + (cacheType == 10) + " allowed=" + isDownloadAllowed(currentAccount, finalFileName));
         operation.setPriority(priority);
         if (stream == null) {
             stream = FileStreamLoadOperation.allStreams.get(documentId);
         }
         if (stream != null) {
-            operation.setStream(stream, streamPriority, streamOffset);
+            if (demand == null) operation.setStream(stream, streamPriority, streamOffset);
+            else operation.setStream(stream, streamPriority, streamOffset, demand);
         }
 
         loaderQueue.add(operation);
@@ -1146,8 +1578,13 @@ public class FileLoader extends BaseController {
         } else {
             fileName = null;
         }
+        DownloadTrafficAudit.onRegistered(currentAccount, fileName, parentObject, "loadFile priority=" + priority + " cacheType=" + cacheType);
         Runnable runnable = () -> loadFileInternal(document, secureDocument, webDocument, location, imageLocation, parentObject, locationExt, locationSize, priority, null, 0, false, cacheType);
         if (cacheType != 10 && !TextUtils.isEmpty(fileName) && !fileName.contains("" + Integer.MIN_VALUE)) {
+            if (document != null && parentObject instanceof MessageObject
+                    && ((MessageObject) parentObject).putInDownloadsStore && !((MessageObject) parentObject).isAnyKindOfSticker()) {
+                getDownloadController().startDownloadFile(document, (MessageObject) parentObject, !loadOperationPathsUI.containsKey(fileName));
+            }
             LoadOperationUIObject uiObject = new FileLoader.LoadOperationUIObject();
             uiObject.loadInternalRunnable = runnable;
             loadOperationPathsUI.put(fileName, uiObject);
@@ -1160,11 +1597,44 @@ public class FileLoader extends BaseController {
     }
 
     protected FileLoadOperation loadStreamFile(final FileLoadOperationStream stream, final TLRPC.Document document, final ImageLocation location, final Object parentObject, final long offset, final boolean priority, int loadingPriority, int cacheType) {
+        return loadStreamFile(stream, document, location, parentObject, offset, priority, loadingPriority, cacheType, null, null);
+    }
+
+    protected FileLoadOperation loadStreamFile(final FileLoadOperationStream stream, final TLRPC.Document document, final ImageLocation location, final Object parentObject, final long offset, final boolean priority, int loadingPriority, FileLoadOperation expectedOperation) {
+        return loadStreamFile(stream, document, location, parentObject, offset, priority, loadingPriority, document == null ? 1 : 0, expectedOperation, null);
+    }
+
+    protected FileLoadOperation loadStreamFile(final FileLoadOperationStream stream, final TLRPC.Document document, final ImageLocation location, final Object parentObject, final long offset, final boolean priority, int loadingPriority, FileLoadOperation expectedOperation, FileLoadOperation.PlaybackReadDemand readDemand) {
+        return loadStreamFile(stream, document, location, parentObject, offset, priority, loadingPriority, document == null ? 1 : 0, expectedOperation, readDemand);
+    }
+
+    private FileLoadOperation loadStreamFile(final FileLoadOperationStream stream, final TLRPC.Document document, final ImageLocation location, final Object parentObject, final long offset, final boolean priority, int loadingPriority, int cacheType, FileLoadOperation expectedOperation, FileLoadOperation.PlaybackReadDemand readDemand) {
+        final String demandFile = document != null ? getAttachFileName(document) :
+                location != null ? getAttachFileName(location.location, "mp4") : null;
+        final FileLoadOperation previous = expectedOperation != null ? expectedOperation :
+                demandFile == null ? null : loadOperationPaths.get(demandFile);
+        final FileLoadOperation.PlaybackReadDemand demand = readDemand != null ? readDemand : new FileLoadOperation.PlaybackReadDemand(stream, previous, false);
+        if (!demand.isCurrent()) {
+            if (stream != null) stream.newDataAvailable();
+            return previous;
+        }
         final CountDownLatch semaphore = new CountDownLatch(1);
         final FileLoadOperation[] result = new FileLoadOperation[1];
         fileLoaderQueue.postRunnable(() -> {
-            result[0] = loadFileInternal(document, null, null, document == null && location != null ? location.location : null, location, parentObject, document == null && location != null ? "mp4" : null, document == null && location != null ? location.currentSize : 0, loadingPriority, stream, offset, priority, cacheType);
-            semaphore.countDown();
+            try {
+                // A terminal failure can arrive while this demand waits in the
+                // queue. Preserve it instead of creating a replacement transfer.
+                if (!demand.isCurrent()) {
+                    result[0] = previous;
+                    if (stream != null) stream.newDataAvailable();
+                } else if (expectedOperation != null && expectedOperation.getStreamFailure() != null) {
+                    result[0] = expectedOperation;
+                } else {
+                    result[0] = loadFileInternal(document, null, null, document == null && location != null ? location.location : null, location, parentObject, document == null && location != null ? "mp4" : null, document == null && location != null ? location.currentSize : 0, loadingPriority, stream, offset, priority, cacheType, demand);
+                }
+            } finally {
+                semaphore.countDown();
+            }
         });
         awaitFileLoadOperation(semaphore, true);
         return result[0];
@@ -1177,11 +1647,21 @@ public class FileLoader extends BaseController {
      * For example, to autoplay a video after sending a message.
      */
     private void awaitFileLoadOperation(CountDownLatch latch, boolean ignoreInterruption) {
+        boolean interrupted = false;
         try {
-            latch.await();
-        } catch (Exception e) {
-            FileLog.e(e, false);
-            if (ignoreInterruption) awaitFileLoadOperation(latch, false);
+            while (true) {
+                try {
+                    latch.await();
+                    return;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                    if (!ignoreInterruption) return;
+                }
+            }
+        } finally {
+            // Keep waiting for the operation when requested, but never lose the
+            // loader cancellation before control returns to the stream reader.
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 
@@ -1192,7 +1672,7 @@ public class FileLoader extends BaseController {
     private void checkDownloadQueue(FileLoadOperation operation, FileLoaderPriorityQueue queue, long delay) {
         fileLoaderQueue.postRunnable(() -> {
             if (queue.remove(operation)) {
-                loadOperationPaths.remove(operation.getFileName());
+                loadOperationPaths.remove(operation.getFileName(), operation);
                 queue.checkLoadingOperations(operation.isStory);
             }
         }, delay);
@@ -1403,7 +1883,7 @@ public class FileLoader extends BaseController {
             return new File("");
         }
         if (documentId != 0) {
-            String path = getInstance(UserConfig.selectedAccount).getFileDatabase().getPath(documentId, dcId, type, useFileDatabaseQueue);
+            String path = getFileDatabase().getPath(documentId, dcId, type, useFileDatabaseQueue);
             if (path != null) {
                 return new File(path);
             }

@@ -121,7 +121,7 @@ public class SharedPhotoVideoCell2 extends FrameLayout {
         blurImageReceiver.setParentView(this);
 
         imageReceiver.setDelegate((imageReceiver1, set, thumb, memCache) -> {
-            if (set && !thumb && currentMessageObject != null && currentMessageObject.hasMediaSpoilers() && imageReceiver.getBitmap() != null) {
+            if (set && !thumb && currentMessageObject != null && currentMessageObject.shouldDrawMediaSpoilers() && imageReceiver.getBitmap() != null) {
                 if (blurImageReceiver.getBitmap() != null) {
                     blurImageReceiver.getBitmap().recycle();
                 }
@@ -193,7 +193,7 @@ public class SharedPhotoVideoCell2 extends FrameLayout {
                 blurImageReceiver.onAttachedToWindow();
             }
         }
-        String restrictionReason = MessagesController.getRestrictionReason(messageObject.messageOwner.restriction_reason);
+        String restrictionReason = messageObject.getDisplayRestrictionReason();
         String imageFilter;
         int stride;
         int width = (int) (AndroidUtilities.displaySize.x / parentColumnsCount / AndroidUtilities.density);
@@ -296,7 +296,7 @@ public class SharedPhotoVideoCell2 extends FrameLayout {
             blurImageReceiver.getBitmap().recycle();
             blurImageReceiver.setImageBitmap((Bitmap) null);
         }
-        if (imageReceiver.getBitmap() != null && currentMessageObject.hasMediaSpoilers() && !currentMessageObject.isMediaSpoilersRevealed) {
+        if (imageReceiver.getBitmap() != null && currentMessageObject.shouldDrawMediaSpoilers() && !currentMessageObject.isMediaSpoilersRevealed) {
             blurImageReceiver.setImageBitmap(Utilities.stackBlurBitmapMax(imageReceiver.getBitmap()));
         }
         if (messageObject != null && messageObject.storyItem != null) {
@@ -411,7 +411,7 @@ public class SharedPhotoVideoCell2 extends FrameLayout {
         }
         if (!PhotoViewer.isShowingImage(currentMessageObject)) {
             imageReceiver.draw(canvas);
-            if (currentMessageObject != null && currentMessageObject.hasMediaSpoilers() && !currentMessageObject.isMediaSpoilersRevealedInSharedMedia) {
+            if (currentMessageObject != null && currentMessageObject.shouldDrawMediaSpoilers() && !currentMessageObject.isMediaSpoilersRevealedInSharedMedia) {
                 canvas.save();
                 canvas.clipRect(leftpadding, padding, leftpadding + imageWidth - rightpadding, padding + imageHeight);
 
@@ -573,7 +573,7 @@ public class SharedPhotoVideoCell2 extends FrameLayout {
     }
 
     public boolean canRevealSpoiler() {
-        return currentMessageObject != null && currentMessageObject.hasMediaSpoilers() && spoilerRevealProgress == 0f && !currentMessageObject.isMediaSpoilersRevealedInSharedMedia;
+        return currentMessageObject != null && currentMessageObject.shouldDrawMediaSpoilers() && spoilerRevealProgress == 0f && !currentMessageObject.isMediaSpoilersRevealedInSharedMedia;
     }
 
     public void startRevealMedia(float x, float y) {
@@ -652,7 +652,7 @@ public class SharedPhotoVideoCell2 extends FrameLayout {
         if (getMeasuredHeight() <= 0 || getMeasuredWidth() <= 0) {
             return;
         }
-        if (currentMessageObject != null && currentMessageObject.hasMediaSpoilers() && SpoilerEffect2.supports()) {
+        if (currentMessageObject != null && currentMessageObject.shouldDrawMediaSpoilers() && SpoilerEffect2.supports()) {
             if (mediaSpoilerEffect2 == null) {
                 mediaSpoilerEffect2 = SpoilerEffect2.getInstance(this);
             }

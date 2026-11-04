@@ -8,12 +8,18 @@
 
 package org.telegram.messenger;
 
+import org.telegram.custom.download.DownloadBenchmark;
+import org.telegram.custom.download.DownloadTrafficAudit;
+import org.telegram.custom.download.DownloadProfile;
+import org.telegram.custom.download.RapidSeekPrefetch;
+import org.telegram.custom.download.DownloadAnomalyDetector;
+
 import android.util.Log;
 
-import org.telegram.custom.CommonFunKt;
 import org.telegram.custom.TgUtilsKt;
 import org.telegram.messenger.utils.ImmutableByteArrayOutputStream;
 import org.telegram.tgnet.ConnectionsManager;
+import org.telegram.tgnet.RequestTiming;
 import org.telegram.tgnet.NativeByteBuffer;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
@@ -39,11 +45,12 @@ public class FileLoadOperation {
     private final boolean FULL_LOGS = false;
     private final static int FINISH_CODE_DEFAULT = 0;
     private final static int FINISH_CODE_FILE_ALREADY_EXIST = 1;
-    public boolean preFinished;
+    public volatile boolean preFinished;
 
     FileLoadOperationStream stream;
     boolean streamPriority;
     long streamOffset;
+    private volatile int streamOpenGeneration = -1;
 
     public static volatile DispatchQueue filesQueue = new DispatchQueue("writeFileQueue");
     public static ImmutableByteArrayOutputStream filesQueueByteBuffer;
@@ -52,24 +59,367 @@ public class FileLoadOperation {
     public boolean isStory;
 
     public volatile boolean caughtPremiumFloodWait;
-    private static long lastToastTime;
-    public static int currentMaxRequestCount;
+    static final class PlaybackReadDemand {
+        final FileLoadOperationStream stream;
+        final FileLoadOperation operation;
+        final int openGeneration;
+        final int seekSerial;
+        final boolean interruptedRead;
+        final boolean actualRead;
+
+        PlaybackReadDemand(FileLoadOperationStream stream, FileLoadOperation operation) {
+            this(stream, operation, true);
+        }
+
+        PlaybackReadDemand(FileLoadOperationStream stream, FileLoadOperation operation, boolean actualRead) {
+            this.actualRead = actualRead;
+            this.stream = stream;
+            this.operation = operation;
+            openGeneration = stream instanceof FileStreamLoadOperation ? ((FileStreamLoadOperation) stream).getOpenGeneration() : -1;
+            seekSerial = operation == null ? 0 : stream instanceof FileStreamLoadOperation
+                    ? operation.confirmedPlaybackSeekSerial : operation.playbackSeekSerial;
+            interruptedRead = stream instanceof FileStreamLoadOperation && Thread.currentThread().isInterrupted();
+        }
+
+        boolean isCurrent() {
+            return !interruptedRead && (operation == null || seekSerial == operation.playbackSeekSerial)
+                    && (!(stream instanceof FileStreamLoadOperation)
+                    || openGeneration == ((FileStreamLoadOperation) stream).getOpenGeneration());
+        }
+    }
+
     public void setStream(FileLoadOperationStream stream, boolean streamPriority, long streamOffset) {
+        setStream(stream, streamPriority, streamOffset, new PlaybackReadDemand(stream, this, false));
+    }
+
+    public void setStream(FileLoadOperationStream stream, boolean streamPriority, long streamOffset, PlaybackReadDemand demand) {
         FileLog.e("FileLoadOperation " + getFileName() + " setStream(" + stream + ")");
-        this.stream = stream;
-        this.streamOffset = streamOffset;
-        this.streamPriority = streamPriority;
+        final int seekSerial = demand.seekSerial;
+        final int openGeneration = demand.openGeneration;
+        if (!demand.isCurrent() || seekSerial != playbackSeekSerial) {
+            if (stream != null) stream.newDataAvailable();
+            return;
+        }
+        // Keep queue restarts bound to the player, not a thumbnail/background reader.
+        if (stream instanceof FileStreamLoadOperation || !(this.stream instanceof FileStreamLoadOperation)
+                || !FileLoader.isVideoPlaybackActive()) {
+            this.stream = stream;
+            this.streamOffset = streamOffset;
+            this.streamPriority = streamPriority;
+            this.streamOpenGeneration = openGeneration;
+            this.streamPlaybackSeekSerial = seekSerial;
+        }
         Utilities.stageQueue.postRunnable(() -> {
+            if (seekSerial != playbackSeekSerial || stream instanceof FileStreamLoadOperation && openGeneration != ((FileStreamLoadOperation) stream).getOpenGeneration()) {
+                if (stream != null) stream.newDataAvailable();
+                return;
+            }
             if (streamListeners == null) {
                 streamListeners = new ArrayList<>();
             }
             if (stream != null && !streamListeners.contains(stream)) {
                 streamListeners.add(stream);
             }
+            if (!streamPriority && stream instanceof FileStreamLoadOperation) {
+                updatePlaybackStreamOffset((FileStreamLoadOperation) stream, streamOffset, openGeneration, seekSerial, demand.actualRead);
+            }
             if (stream != null && state != stateDownloading && state != stateIdle) {
                 stream.newDataAvailable();
             }
         });
+    }
+
+    /** An explicit seek invalidates read demand; reconcile requests once its real cursor is known. */
+    public synchronized Runnable onPlaybackSeek() {
+        final int serial = ++playbackSeekSerial;
+        auditSeekStartedAt = android.os.SystemClock.elapsedRealtime();
+        seekPrefetch.onSeek(auditSeekStartedAt);
+        Utilities.stageQueue.postRunnable(() -> {
+            if (serial != playbackSeekSerial || appliedPlaybackSeekSerial == serial) return;
+            applyPlaybackSeek(serial);
+        });
+        return () -> onPlaybackSeekApplied(serial);
+    }
+
+    /** Invoked by a message on ExoPlayer's playback thread, after its seek message. */
+    private synchronized void onPlaybackSeekApplied(int serial) {
+        if (serial != playbackSeekSerial || cancelledByUser) return;
+        confirmedPlaybackSeekSerial = serial;
+        Utilities.stageQueue.postRunnable(() -> {
+            if (serial != playbackSeekSerial) return;
+            DownloadTrafficAudit.event("player_seek_applied", currentAccount, getFileName(),
+                    "serial=" + serial + " sinceSeekMs=" + (android.os.SystemClock.elapsedRealtime() - auditSeekStartedAt));
+            // A target open/read can arrive before this acknowledgement. Wake it
+            // so it captures the confirmed serial rather than keeping the old demand.
+            notifyStreamListeners();
+        });
+    }
+
+    /** Player release may discard the queued acknowledgement message. */
+    public synchronized void releasePlaybackSeekBarrier() {
+        confirmedPlaybackSeekSerial = playbackSeekSerial;
+        seekPrefetch.reset();
+        Utilities.stageQueue.cancelRunnable(playbackPrefetchRestore);
+    }
+
+    /** stageQueue only; a fresh read/open demand will bind the new position. */
+    private void applyPlaybackSeek(int serial) {
+        appliedPlaybackSeekSerial = serial;
+        playbackRetriedOffset = -1;
+        playbackStreamGeneration = -1;
+        playbackReadStream = null;
+        streamOpenGeneration = -1;
+        if (state == stateDownloading && started && requestInfos != null && notLoadedBytesRanges != null) {
+            // Keep in-flight data until the confirmed read tells us which requests are still useful.
+            priorityRequestInfo = null;
+            streamPriorityStartOffset = 0;
+            playbackUrgentOffset = -1;
+            DownloadBenchmark.onPlaybackSeek(this);
+            // A seek satisfied inside ExoPlayer's buffer may keep this data source open.
+            // Wake the reader to submit the latest confirmed cursor before we refill its window.
+            notifyStreamListeners();
+        }
+        DownloadTrafficAudit.event("player_seek", currentAccount, getFileName(), "serial=" + serial);
+        schedulePlaybackPrefetchRestore();
+    }
+
+    /** stageQueue; retain only the forward window needed by the latest actual seek read. */
+    private void reconcilePlaybackSeekRequests(long offset, int serial) {
+        if (serial == 0 || reconciledPlaybackSeekSerial == serial || serial != playbackSeekSerial
+                || serial != confirmedPlaybackSeekSerial || cancelledByUser || paused || !started
+                || state != stateDownloading || notLoadedBytesRanges == null || isPreloadVideoOperation
+                || totalBytesCount <= 0 || offset < 0 || isPlaybackReadPending()
+                || !FileLoader.isCurrentVideoDownload(currentAccount, getFileName())) return;
+        long available = getDownloadedLengthFromOffsetInternal(notLoadedBytesRanges, offset,
+                Math.max(0, totalBytesCount - offset));
+        long nextMissing = offset + available;
+        long windowBytes = Math.max(4096L, (long) Math.max(1, currentMaxDownloadRequests)
+                * Math.max(4096, currentDownloadChunkSize));
+        long windowEnd = nextMissing >= totalBytesCount ? nextMissing
+                : nextMissing + Math.min(windowBytes, totalBytesCount - nextMissing);
+        int original = requestInfos.size() + delayedRequestInfos.size();
+        int kept = 0;
+        for (RequestInfo info : requestInfos) {
+            if (isPlaybackSeekRequestUseful(info, nextMissing, windowEnd)) {
+                info.playbackSeekSerial = serial;
+                kept++;
+            }
+        }
+        for (RequestInfo info : delayedRequestInfos) {
+            if (isPlaybackSeekRequestUseful(info, nextMissing, windowEnd)) {
+                info.playbackSeekSerial = serial;
+                kept++;
+            }
+        }
+        reconciledPlaybackSeekSerial = serial;
+        if (kept == 0 && original > 0) {
+            clearOperation(null, false, false);
+        } else if (kept < original) {
+            for (int i = requestInfos.size() - 1; i >= 0; i--) {
+                RequestInfo info = requestInfos.get(i);
+                if (isPlaybackSeekRequestUseful(info, nextMissing, windowEnd)) continue;
+                requestInfos.remove(i);
+                info.cancelled = true;
+                removePart(notRequestedBytesRanges, info.offset, info.offset + info.chunkSize);
+                if (info.requestToken != 0) ConnectionsManager.getInstance(currentAccount).cancelRequest(info.requestToken, true);
+                if (priorityRequestInfo == info) priorityRequestInfo = null;
+            }
+            for (int i = delayedRequestInfos.size() - 1; i >= 0; i--) {
+                RequestInfo info = delayedRequestInfos.get(i);
+                if (isPlaybackSeekRequestUseful(info, nextMissing, windowEnd)) continue;
+                delayedRequestInfos.remove(i);
+                info.cancelled = true;
+                removePart(notRequestedBytesRanges, info.offset, info.offset + info.chunkSize);
+                if (info.response != null) {
+                    info.response.disableFree = false;
+                    info.response.freeResources();
+                } else if (info.responseWeb != null) {
+                    info.responseWeb.disableFree = false;
+                    info.responseWeb.freeResources();
+                } else if (info.responseCdn != null) {
+                    info.responseCdn.disableFree = false;
+                    info.responseCdn.freeResources();
+                }
+                if (priorityRequestInfo == info) priorityRequestInfo = null;
+            }
+            DownloadTrafficAudit.onRequestsCleared(original - kept);
+        }
+        DownloadTrafficAudit.event("seek_window_reconcile", currentAccount, getFileName(),
+                "serial=" + serial + " readOffset=" + offset + " cached=" + (available > 0)
+                        + " nextMissing=" + nextMissing + " windowEnd=" + windowEnd
+                        + " kept=" + kept + " cancelled=" + (original - kept));
+    }
+
+    private boolean isPlaybackSeekRequestUseful(RequestInfo info, long start, long end) {
+        return !info.cancelled && !info.cancelling && start < end
+                && info.offset < end && info.offset + info.chunkSize > start;
+    }
+
+    private void schedulePlaybackPrefetchRestore() {
+        Utilities.stageQueue.cancelRunnable(playbackPrefetchRestore);
+        long remaining = seekPrefetch.remainingMillis(android.os.SystemClock.elapsedRealtime());
+        auditPrefetchRestoreAt = android.os.SystemClock.elapsedRealtime() + remaining;
+        if (remaining > 0) {
+            if (isPlaybackPrefetchLimited()) DownloadTrafficAudit.event("seek_prefetch_limit", currentAccount, getFileName(),
+                    "serial=" + playbackSeekSerial + " budgetKB=2048 window=" + getPlaybackRequestLimit() + " remainingMs=" + remaining);
+            Utilities.stageQueue.postRunnable(playbackPrefetchRestore, remaining);
+        }
+    }
+
+    private void restorePlaybackPrefetch() {
+        if (cancelledByUser || !FileLoader.isCurrentVideoDownload(currentAccount, getFileName())) return;
+        long remaining = seekPrefetch.remainingMillis(android.os.SystemClock.elapsedRealtime());
+        if (remaining > 0) {
+            Utilities.stageQueue.postRunnable(playbackPrefetchRestore, remaining);
+        } else if (state == stateDownloading && started && !paused) {
+            long late = android.os.SystemClock.elapsedRealtime() - auditPrefetchRestoreAt;
+            if (auditPrefetchRestoreAt > 0 && late > 1000) DownloadTrafficAudit.anomaly("prefetch_restore_late", currentAccount, getFileName(),
+                    "lateMs=" + late + " " + getDownloadAuditState());
+            DownloadTrafficAudit.event("seek_prefetch_restore", currentAccount, getFileName(),
+                    "serial=" + playbackSeekSerial + " window=" + getPlaybackRequestLimit());
+            startDownloadRequest(-1);
+        }
+    }
+
+    /** Apply read demand without mistaking demuxer close/open for a user seek. */
+    private void updatePlaybackStreamOffset(FileStreamLoadOperation stream, long offset, int generation, int seekSerial, boolean actualRead) {
+        if (seekSerial != playbackSeekSerial || seekSerial != confirmedPlaybackSeekSerial
+                || generation != stream.getOpenGeneration()) return;
+        if (appliedPlaybackSeekSerial != seekSerial) applyPlaybackSeek(seekSerial);
+        if (!actualRead && playbackStream == stream && !isPlaybackReadPending()) {
+            // A delayed open/queue binding must not rewind an established read cursor.
+            if (this.stream == stream) streamOffset = playbackStreamOffset;
+            return;
+        }
+        boolean newReadBinding = playbackReadStream != stream || playbackReadGeneration != generation
+                || playbackReadSeekSerial != seekSerial;
+        playbackStream = stream;
+        playbackStreamGeneration = generation;
+        if (this.stream == stream) {
+            streamOffset = offset;
+            streamOpenGeneration = generation;
+            streamPlaybackSeekSerial = seekSerial;
+        }
+        playbackStreamOffset = offset;
+        streamStartOffset = offset / 4096 * 4096;
+        if (!actualRead) {
+            if (newReadBinding) DownloadTrafficAudit.event("stream_open_wait_read", currentAccount, getFileName(),
+                    "serial=" + seekSerial + " offset=" + offset + " openGen=" + generation);
+            return;
+        }
+        // Open generations may change without a new target; only actual cursor changes release the retry bound.
+        if (playbackRetriedOffset != offset) playbackRetriedOffset = -1;
+        // Record valid first reads even while queued or not yet initialized. A
+        // subsequent start can then continue instead of waiting for a second read.
+        playbackReadStream = stream;
+        playbackReadGeneration = generation;
+        playbackReadSeekSerial = seekSerial;
+        if (newReadBinding) DownloadTrafficAudit.event("stream_actual_read", currentAccount, getFileName(),
+                "serial=" + seekSerial + " offset=" + offset + " openGen=" + generation);
+        if (seekSerial > 0 && auditSeekReadSerial != seekSerial) {
+            auditSeekReadSerial = seekSerial;
+            DownloadTrafficAudit.event("seek_first_read", currentAccount, getFileName(),
+                    "serial=" + seekSerial + " offset=" + offset + " openGen=" + generation
+                            + " cached=" + (getDownloadedLengthFromOffsetInternal(notLoadedBytesRanges, offset, 1) > 0)
+                            + " sinceSeekMs=" + (android.os.SystemClock.elapsedRealtime() - auditSeekStartedAt));
+        }
+        int requestConnection = -1;
+        if (state == stateDownloading && started && requestInfos != null && notLoadedBytesRanges != null) {
+            boolean missing = getDownloadedLengthFromOffsetInternal(notLoadedBytesRanges, offset, 1) == 0;
+            playbackUrgentOffset = missing ? offset : -1;
+            reconcilePlaybackSeekRequests(offset, seekSerial);
+            RequestInfo targetRequest = null;
+            boolean requested = false;
+            for (RequestInfo info : requestInfos) {
+                if (!info.cancelled && !info.cancelling && info.offset <= offset && offset < info.offset + info.chunkSize) {
+                    targetRequest = info;
+                    requested = true;
+                    break;
+                }
+            }
+            if (!requested) {
+                for (RequestInfo info : delayedRequestInfos) {
+                    if (info.offset <= offset && offset < info.offset + info.chunkSize) {
+                        requested = true;
+                        break;
+                    }
+                }
+            }
+            if (missing && targetRequest != null) {
+                requestConnection = recoverSlowPlaybackRequest(offset, targetRequest);
+                if (requestConnection != -1) requested = false;
+            }
+            if (missing && !requested) {
+                // Track/header reads may jump between distant regions of the same file.
+                // Reclaim one slot for the urgent read, preserving the rest of the window.
+                makePlaybackRequestSlot(offset);
+            }
+        }
+        if (state == stateDownloading && started && requestInfos != null && !paused && FileLoader.isDownloadAllowed(currentAccount, getFileName())) {
+            startDownloadRequest(requestConnection);
+        }
+    }
+
+    /** stageQueue; one recovery per unchanged read cursor, only while other chunks progress. */
+    private int recoverSlowPlaybackRequest(long offset, RequestInfo info) {
+        if (playbackRetriedOffset == offset || cancelledByUser || paused || requestingReference || reuploadingCdn
+                || !FileLoader.isCurrentVideoDownload(currentAccount, getFileName())
+                || !FileLoader.isDownloadAllowed(currentAccount, getFileName())
+                || info.cancelled || info.cancelling || info.requestToken == 0 || info.benchmarkSentAt <= 0
+                || info.response != null || info.responseWeb != null || info.responseCdn != null
+                || downloadedBytes <= info.playbackBytesAtSend
+                || (info.connectionType != ConnectionsManager.ConnectionTypeDownload && info.connectionType != ConnectionsManager.ConnectionTypeDownload2)) return -1;
+        long age = android.os.SystemClock.elapsedRealtime() - info.benchmarkSentAt;
+        if (age < 2500) return -1;
+        int connection = info.connectionType == ConnectionsManager.ConnectionTypeDownload
+                ? ConnectionsManager.ConnectionTypeDownload2 : ConnectionsManager.ConnectionTypeDownload;
+        playbackRetriedOffset = offset;
+        info.cancelled = true;
+        requestInfos.remove(info);
+        removePart(notRequestedBytesRanges, info.offset, info.offset + info.chunkSize);
+        if (priorityRequestInfo == info) priorityRequestInfo = null;
+        ConnectionsManager.getInstance(currentAccount).cancelRequest(info.requestToken, true);
+        DownloadTrafficAudit.onRequestsCleared(1);
+        DownloadTrafficAudit.anomaly("target_request_retry", currentAccount, getFileName(),
+                "readOffset=" + offset + " oldOffset=" + info.offset + " oldBytes=" + info.chunkSize
+                        + " requestAgeMs=" + age + " progressSinceSent=" + (downloadedBytes - info.playbackBytesAtSend)
+                        + " oldConnection=" + info.connectionType + " newConnection=" + connection
+                        + " seekSerial=" + playbackSeekSerial + " timing={"
+                        + getRequestTimingAudit(info, android.os.SystemClock.elapsedRealtime()) + "} " + getDownloadAuditState());
+        return connection;
+    }
+
+    private boolean isPlaybackReadPending() {
+        return playbackStream instanceof FileStreamLoadOperation
+                && (playbackReadStream != playbackStream || playbackReadGeneration != playbackStreamGeneration
+                || playbackReadGeneration != ((FileStreamLoadOperation) playbackStream).getOpenGeneration()
+                || playbackReadSeekSerial != playbackSeekSerial);
+    }
+
+    private void makePlaybackRequestSlot(long offset) {
+        if (requestInfos.isEmpty()) return;
+        if (requestInfos.size() + delayedRequestInfos.size() < getPlaybackRequestLimit()
+                && getPlaybackPrefetchRemainingBytes() >= 4096) return;
+        RequestInfo farthest = null;
+        long distance = -1;
+        for (RequestInfo info : requestInfos) {
+            long next = Math.abs(info.offset - offset);
+            if (next > distance) {
+                farthest = info;
+                distance = next;
+            }
+        }
+        if (farthest == null) return;
+        requestInfos.remove(farthest);
+        removePart(notRequestedBytesRanges, farthest.offset, farthest.offset + farthest.chunkSize);
+        farthest.cancelled = true;
+        if (farthest.requestToken != 0) {
+            ConnectionsManager.getInstance(currentAccount).cancelRequest(farthest.requestToken, true);
+        }
+        if (priorityRequestInfo == farthest) priorityRequestInfo = null;
+        DownloadTrafficAudit.onRequestsCleared(1);
+        DownloadTrafficAudit.event("playback_request_retarget", currentAccount, getFileName(),
+                "offset=" + offset + " cancelledOffset=" + farthest.offset + " kept=" + requestInfos.size());
     }
 
     public int getPositionInQueue() {
@@ -102,6 +452,11 @@ public class FileLoadOperation {
     protected static class RequestInfo {
         public int requestToken;
         public long requestStartTime;
+        private long benchmarkSentAt;
+        private long playbackBytesAtSend;
+        private RequestTiming requestTiming;
+        private int benchmarkGeneration;
+        private int playbackSeekSerial;
         public int chunkSize;
         public int connectionType;
         private long offset;
@@ -158,7 +513,7 @@ public class FileLoadOperation {
     private int maxDownloadRequests = 4;
     private int maxDownloadRequestsBig = 4;
     private int bigFileSizeFrom = 10 * 1024 * 1024;
-    private int maxCdnParts = (int) (FileLoader.DEFAULT_MAX_FILE_SIZE / downloadChunkSizeBig);
+    private int maxCdnParts = (int) (FileLoader.DEFAULT_MAX_FILE_SIZE / cdnChunkCheckSize);
 
     //load small parts for stream
     private int downloadChunkSizeAnimation = 1024 * 128;
@@ -198,18 +553,43 @@ public class FileLoadOperation {
     private long requestedBytesCount;
 
     public int currentAccount;
-    private boolean started;
+    private volatile boolean started;
     private int datacenterId;
     private int initialDatacenterId;
     protected TLRPC.InputFileLocation location;
     private TLRPC.InputWebFileLocation webLocation;
     private WebFile webFile;
     private volatile int state = stateIdle;
+    private volatile boolean fileReferenceRefreshFailed;
+    private volatile boolean cancelledByUser;
     private volatile boolean paused;
     private long downloadedBytes;
     public long totalBytesCount;
     private long bytesCountPadding;
     private long streamStartOffset;
+    private FileLoadOperationStream playbackStream;
+    private FileLoadOperationStream playbackReadStream;
+    private int reconciledPlaybackSeekSerial;
+    private int playbackReadGeneration = -1;
+    private int playbackReadSeekSerial = -1;
+    private int playbackStreamGeneration = -1;
+    private volatile int playbackSeekSerial;
+    private volatile int confirmedPlaybackSeekSerial;
+    private final RapidSeekPrefetch seekPrefetch = new RapidSeekPrefetch();
+    private final Runnable playbackPrefetchRestore = this::restorePlaybackPrefetch;
+    private volatile long auditSeekStartedAt;
+    private DownloadAnomalyDetector anomalyDetector;
+    private long auditPrefetchRestoreAt;
+    private long auditDownload1CallbackAt = -1, auditDownload2CallbackAt = -1;
+    private long auditDownload1PayloadBytes, auditDownload2PayloadBytes;
+    private int auditSeekReadSerial, auditSeekRequestSerial, auditSeekPayloadSerial, auditSeekTargetPayloadSerial;
+    private int appliedPlaybackSeekSerial;
+    private volatile int streamPlaybackSeekSerial;
+    private long playbackStreamOffset = -1;
+    private long playbackUrgentOffset = -1;
+    private long playbackRetriedOffset = -1;
+    private long auditFirstRequestAt;
+    private boolean auditFirstPayloadLogged;
     private long streamPriorityStartOffset;
     private RequestInfo priorityRequestInfo;
     private FileLoadOperationDelegate delegate;
@@ -217,6 +597,7 @@ public class FileLoadOperation {
     private byte[] iv;
     private int currentDownloadChunkSize;
     private int currentMaxDownloadRequests;
+    private volatile DownloadProfile downloadProfileOverride;
     private int requestsCount;
     private int renameRetryCount;
     private static int globalRequestPointer;
@@ -284,7 +665,24 @@ public class FileLoadOperation {
     }
 
     private void updateParams() {
-        if ((preloadPrefixSize > 0 || MessagesController.getInstance(currentAccount).getfileExperimentalParams) && !forceSmallChunk) {
+        // Reset every profile field so disabling boost also affects resumed tasks.
+        downloadChunkSize = 1024 * 32;
+        downloadChunkSizeBig = 1024 * 128;
+        downloadChunkSizeAnimation = 1024 * 128;
+        maxDownloadRequests = 4;
+        maxDownloadRequestsBig = 4;
+        maxDownloadRequestsAnimation = 4;
+        bigFileSizeFrom = 10 * 1024 * 1024;
+        if (forceSmallChunk) {
+            downloadChunkSizeBig = 1024 * 128;
+            maxDownloadRequests = 4;
+            maxDownloadRequestsBig = 4;
+        } else if (TgUtilsKt.getDownloadBoostEnabled()) {
+            DownloadProfile profile = DownloadBenchmark.getSelectedProfile();
+            downloadChunkSize = downloadChunkSizeBig = downloadChunkSizeAnimation = profile.chunkKb * 1024;
+            maxDownloadRequests = maxDownloadRequestsBig = maxDownloadRequestsAnimation = profile.requests;
+            bigFileSizeFrom = 1024 * 512;
+        } else if (preloadPrefixSize > 0 || MessagesController.getInstance(currentAccount).getfileExperimentalParams) {
             downloadChunkSizeBig = 1024 * 512;
             maxDownloadRequests = 8;
             maxDownloadRequestsBig = 8;
@@ -293,8 +691,113 @@ public class FileLoadOperation {
             maxDownloadRequests = 4;
             maxDownloadRequestsBig = 4;
         }
-        maxCdnParts = (int) (FileLoader.DEFAULT_MAX_FILE_SIZE / downloadChunkSizeBig);
+        maxCdnParts = (int) (FileLoader.DEFAULT_MAX_FILE_SIZE / cdnChunkCheckSize);
     }
+
+    private int getDownloadRequestLimit() {
+        if (forceSmallChunk) {
+            return 4;
+        }
+        if (downloadProfileOverride != null) return downloadProfileOverride.requests;
+        return isStory ? maxDownloadRequestsBig : isStream ? maxDownloadRequestsAnimation :
+                totalBytesCount >= bigFileSizeFrom ? maxDownloadRequestsBig : maxDownloadRequests;
+    }
+
+    public void updateDownloadSettings() {
+        Utilities.stageQueue.postRunnable(this::applyCurrentDownloadSettings);
+    }
+
+    private void applyCurrentDownloadSettings() {
+        updateParams();
+        if (currentDownloadChunkSize == 0) return;
+        if (downloadProfileOverride == null && canChangeDownloadParameters()) {
+            int chunkSize = isStory ? downloadChunkSizeBig : isStream ? downloadChunkSizeAnimation :
+                    totalBytesCount >= bigFileSizeFrom ? downloadChunkSizeBig : downloadChunkSize;
+            changeDownloadParameters(chunkSize, getDownloadRequestLimit(), null);
+        }
+        currentMaxDownloadRequests = getDownloadRequestLimit();
+        if (state == stateDownloading && !paused) startDownloadRequest(-1);
+    }
+
+    private boolean canChangeDownloadParameters() {
+        return state == stateDownloading && notLoadedBytesRanges != null && key == null && !isPreloadVideoOperation
+                && !requestingReference && !reuploadingCdn && !forceSmallChunk;
+    }
+
+    /** stageQueue only. Outstanding chunks are returned to their missing ranges. */
+    private boolean changeDownloadParameters(int chunkSize, int requests, DownloadProfile profile) {
+        if (!canChangeDownloadParameters()) return false;
+        if (!requestInfos.isEmpty() || !delayedRequestInfos.isEmpty()) {
+            clearOperation(null, false, false);
+        }
+        priorityRequestInfo = null;
+        downloadProfileOverride = profile;
+        currentDownloadChunkSize = isCdn ? Math.min(chunkSize, cdnChunkCheckSize) : chunkSize;
+        currentMaxDownloadRequests = requests;
+        return true;
+    }
+
+    public boolean applyDownloadProfile(DownloadProfile profile) {
+        return changeDownloadParameters(profile.chunkKb * 1024, profile.requests, profile);
+    }
+
+    public void continueDownloadAfterProfileChange() {
+        startDownloadRequest(-1);
+    }
+
+    public void finishDownloadProfile() {
+        if (downloadProfileOverride == null) return;
+        downloadProfileOverride = null;
+        applyCurrentDownloadSettings();
+    }
+
+    public String getDownloadBenchmarkContext() {
+        return currentAccount + "_" + ApplicationLoader.getCurrentNetworkType() + "_" +
+                (isCdn ? cdnDatacenterId : datacenterId) + "_" + (isCdn ? "cdn" : "direct");
+    }
+
+    public String getDownloadBenchmarkParameters() {
+        return currentDownloadChunkSize / 1024 + " KB × " + currentMaxDownloadRequests + " 请求";
+    }
+
+    public boolean isPlaybackBuffering() {
+        if (playbackStream == null || playbackStreamOffset < 0 || notLoadedBytesRanges == null || state != stateDownloading) return false;
+        if (FileLoader.isVideoPlaybackBuffering(currentAccount, getFileName())) return true;
+        long offset = playbackUrgentOffset >= 0 ? playbackUrgentOffset : playbackStreamOffset;
+        long required = Math.min(512 * 1024, totalBytesCount - offset);
+        return required > 0 && getDownloadedLengthFromOffsetInternal(notLoadedBytesRanges, offset, required) < required;
+    }
+
+    public boolean isPlaybackPrefetchLimited() {
+        return notLoadedBytesRanges != null && !isPreloadVideoOperation
+                && FileLoader.isCurrentVideoDownload(currentAccount, getFileName())
+                && seekPrefetch.remainingMillis(android.os.SystemClock.elapsedRealtime()) > 0;
+    }
+
+    private long getPlaybackPrefetchRemainingBytes() {
+        if (!isPlaybackPrefetchLimited()) return Long.MAX_VALUE;
+        long remaining = seekPrefetch.getByteBudget(android.os.SystemClock.elapsedRealtime());
+        if (remaining == Long.MAX_VALUE) return remaining;
+        if (requestInfos != null) for (RequestInfo info : requestInfos) remaining -= info.chunkSize;
+        if (delayedRequestInfos != null) for (RequestInfo info : delayedRequestInfos) remaining -= info.chunkSize;
+        return Math.max(0, remaining);
+    }
+
+    private int getPlaybackRequestLimit() {
+        return FileLoader.isVideoPlaybackInitialProbe(currentAccount, getFileName())
+                ? Math.min(2, currentMaxDownloadRequests) : currentMaxDownloadRequests;
+    }
+
+    /** Keep only the demanded chunk small; fill other slots with profile-sized data. */
+    private int getPlaybackRequestChunkSize(long downloadOffset, boolean buffering) {
+        long urgentOffset = playbackUrgentOffset >= 0 ? playbackUrgentOffset : playbackStreamOffset;
+        int urgentChunkSize = Math.min(currentDownloadChunkSize, 128 * 1024);
+        boolean urgent = buffering && urgentOffset >= downloadOffset
+                && urgentOffset - downloadOffset < urgentChunkSize;
+        return urgent ? urgentChunkSize : currentDownloadChunkSize;
+    }
+
+    private static volatile long lastLogParamsTime;
 
     public FileLoadOperation(ImageLocation imageLocation, Object parent, String extension, long size) {
         updateParams();
@@ -512,6 +1015,128 @@ public class FileLoadOperation {
         return started && !paused;
     }
 
+    public boolean isActivelyDownloading() {
+        return state == stateDownloading && started && !paused && !preFinished && !cancelledByUser;
+    }
+
+    /** stageQueue only: includes outstanding requests even when an operation is paused. */
+    public int getInFlightRequestCount() { return requestInfos == null ? 0 : requestInfos.size(); }
+
+    /** stageQueue only; diagnostics never modify requests, retries or scheduling. */
+    public void auditDownloadAnomalies(long now) {
+        if (!DownloadTrafficAudit.isWatching()) return;
+        if (anomalyDetector == null) anomalyDetector = new DownloadAnomalyDetector();
+        DownloadAnomalyDetector.Snapshot snapshot = new DownloadAnomalyDetector.Snapshot();
+        snapshot.epoch = playbackSeekSerial;
+        snapshot.video = FileLoader.isCurrentVideoDownload(currentAccount, getFileName());
+        snapshot.running = state == stateDownloading && started && !cancelledByUser;
+        snapshot.allowed = FileLoader.isDownloadAllowed(currentAccount, getFileName());
+        snapshot.paused = paused || cancelledByUser;
+        snapshot.buffering = snapshot.video && FileLoader.isVideoPlaybackBuffering(currentAccount, getFileName());
+        snapshot.readPending = playbackStream == null || isPlaybackReadPending();
+        snapshot.referenceRefreshing = requestingReference;
+        snapshot.bytes = downloadedBytes;
+        snapshot.offset = playbackStreamOffset;
+        snapshot.requests = (requestInfos == null ? 0 : requestInfos.size())
+                + (delayedRequestInfos == null ? 0 : delayedRequestInfos.size());
+        snapshot.missing = !snapshot.readPending && snapshot.offset >= 0
+                && (totalBytesCount <= 0 || snapshot.offset < totalBytesCount)
+                && getDownloadedLengthFromOffsetInternal(notLoadedBytesRanges, snapshot.offset, 1) == 0;
+        long oldestOffset = -1, targetRequestAge = -1;
+        RequestInfo oldestRequest = null, targetRequest = null;
+        if (requestInfos != null) for (RequestInfo info : requestInfos) {
+            if (info.cancelled || info.cancelling || info.benchmarkSentAt <= 0) continue;
+            long age = Math.max(0, now - info.benchmarkSentAt);
+            if (age > snapshot.oldestRequestAgeMs) { snapshot.oldestRequestAgeMs = age; oldestOffset = info.offset; oldestRequest = info; }
+            if (info.offset <= snapshot.offset && snapshot.offset < info.offset + info.chunkSize) { targetRequestAge = age; targetRequest = info; }
+        }
+        java.util.List<DownloadAnomalyDetector.Signal> signals = anomalyDetector.sample(now, snapshot);
+        if (signals.isEmpty()) return;
+        if (targetRequest == null && delayedRequestInfos != null) for (RequestInfo info : delayedRequestInfos) {
+            if (info.offset <= snapshot.offset && snapshot.offset < info.offset + info.chunkSize) { targetRequest = info; break; }
+        }
+        String context = " scope=operation context=" + getDownloadBenchmarkContext()
+                + " readOffset=" + snapshot.offset + " missing=" + snapshot.missing
+                + " oldestOffset=" + oldestOffset + " oldestRequestMs=" + snapshot.oldestRequestAgeMs
+                + " targetRequestMs=" + targetRequestAge + " loadedBytes=" + downloadedBytes + " totalBytes=" + totalBytesCount
+                + " requestingReference=" + requestingReference + " reuploadingCdn=" + reuploadingCdn
+                + " allowed=" + snapshot.allowed + " oldestTiming={" + getRequestTimingAudit(oldestRequest, now)
+                + "} targetTiming={" + getRequestTimingAudit(targetRequest, now) + "} " + getDownloadAuditState();
+        for (DownloadAnomalyDetector.Signal signal : signals) {
+            String detail = "observedMs=" + signal.durationMs + context;
+            if (signal.recovered) DownloadTrafficAudit.recovered(signal.code, currentAccount, getFileName(), detail);
+            else DownloadTrafficAudit.anomaly(signal.code, currentAccount, getFileName(), detail);
+        }
+    }
+
+    /** Read-only fields; native timestamps are volatile and summaries stay on stageQueue. */
+    private String getRequestTimingAudit(RequestInfo info, long now) {
+        if (info == null) return "request=none";
+        return "token=" + info.requestToken + " connection=" + info.connectionType + " "
+                + (info.requestTiming == null ? "phase=unobserved" : info.requestTiming.describe(now));
+    }
+
+    private void auditRequestError(RequestInfo requestInfo, TLRPC.TL_error error) {
+        if (error.code == -2000) return; // Native cancellation of an unsent/paused request.
+        String name = DownloadTrafficAudit.safeErrorName(error.text);
+        DownloadTrafficAudit.anomaly("request_error_" + name, currentAccount, getFileName(),
+                "rpcCode=" + error.code + " rpcError=" + name + " offset=" + requestInfo.offset + " bytes=" + requestInfo.chunkSize
+                        + " requestAgeMs=" + (requestInfo.benchmarkSentAt > 0 ? android.os.SystemClock.elapsedRealtime() - requestInfo.benchmarkSentAt : -1)
+                        + " context=" + getDownloadBenchmarkContext() + " timing={"
+                        + getRequestTimingAudit(requestInfo, android.os.SystemClock.elapsedRealtime()) + "} " + getDownloadAuditState());
+    }
+
+    public String getDownloadAuditState() {
+        long inflightBytes = 0;
+        int smallRequests = 0;
+        if (requestInfos != null) {
+            for (RequestInfo info : requestInfos) {
+                inflightBytes += info.chunkSize;
+                if (info.chunkSize <= 128 * 1024) smallRequests++;
+            }
+        }
+        long urgentOffset = playbackUrgentOffset >= 0 ? playbackUrgentOffset : playbackStreamOffset;
+        long aheadBytes = 0;
+        if (notLoadedBytesRanges != null && urgentOffset >= 0 && state == stateDownloading) {
+            long required = Math.min(512 * 1024, Math.max(0, totalBytesCount - urgentOffset));
+            aheadBytes = getDownloadedLengthFromOffsetInternal(notLoadedBytesRanges, urgentOffset, required);
+        }
+        return "op=" + Integer.toHexString(System.identityHashCode(this)) + " requests=" + getInFlightRequestCount()
+                + " cancelling=" + (cancelledRequestInfos == null ? 0 : cancelledRequestInfos.size())
+                + " delayed=" + (delayedRequestInfos == null ? 0 : delayedRequestInfos.size())
+                + " state=" + state + " paused=" + paused + " cancelled=" + cancelledByUser
+                + " chunkKB=" + currentDownloadChunkSize / 1024 + " window=" + currentMaxDownloadRequests
+                + " effectiveWindow=" + getPlaybackRequestLimit()
+                + " initialProbe=" + FileLoader.isVideoPlaybackInitialProbe(currentAccount, getFileName())
+                + " inflightKB=" + inflightBytes / 1024 + " smallInflight=" + smallRequests
+                + " buffering=" + isPlaybackBuffering()
+                + " playerBuffering=" + FileLoader.isVideoPlaybackBuffering(currentAccount, getFileName())
+                + " urgentOffset=" + urgentOffset + " aheadKB=" + aheadBytes / 1024
+                + " stream=" + (playbackStream != null) + " seekOffset=" + playbackStreamOffset
+                + " openGen=" + playbackStreamGeneration + " seekSerial=" + appliedPlaybackSeekSerial + "/" + playbackSeekSerial + " seekConfirmed=" + confirmedPlaybackSeekSerial
+                + " readReady=" + !isPlaybackReadPending() + " seekPrefetchLimited=" + isPlaybackPrefetchLimited()
+                + " accountConnectionState=" + ConnectionsManager.getInstance(currentAccount).getConnectionState()
+                + " conn1LastCallbackMs=" + (auditDownload1CallbackAt < 0 ? -1 : android.os.SystemClock.elapsedRealtime() - auditDownload1CallbackAt)
+                + " conn2LastCallbackMs=" + (auditDownload2CallbackAt < 0 ? -1 : android.os.SystemClock.elapsedRealtime() - auditDownload2CallbackAt)
+                + " conn1PayloadKB=" + auditDownload1PayloadBytes / 1024 + " conn2PayloadKB=" + auditDownload2PayloadBytes / 1024;
+    }
+
+    public String getStreamFailure() {
+        if (cancelledByUser) return "DOWNLOAD_CANCELLED";
+        if (state == stateFailed) {
+            return fileReferenceRefreshFailed ? "FILE_REFERENCE_REFRESH_FAILED" : "DOWNLOAD_FAILED";
+        }
+        return state == stateCanceled ? "DOWNLOAD_CANCELLED" : null;
+    }
+
+    void failFileReferenceRefresh() {
+        if (state == stateFailed || state == stateFinished || state == stateCanceled || state == stateCancelling) {
+            return;
+        }
+        fileReferenceRefreshFailed = true;
+        onFail(false, 0);
+    }
+
     public int getCurrentType() {
         return currentType;
     }
@@ -683,8 +1308,8 @@ public class FileLoadOperation {
         });
         try {
             countDownLatch.await();
-        } catch (Exception e) {
-            FileLog.e(e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
         return result[0];
     }
@@ -741,24 +1366,36 @@ public class FileLoadOperation {
     }
 
     protected long[] getDownloadedLengthFromOffset(final long offset, final long length) {
+        return getDownloadedLengthFromOffset(offset, length, null);
+    }
+
+    protected long[] getDownloadedLengthFromOffset(final long offset, final long length, final PlaybackReadDemand demand) {
         final CountDownLatch countDownLatch = new CountDownLatch(1);
         final long[] result = new long[2];
         Utilities.stageQueue.postRunnable(() -> {
             try {
-                result[0] = getDownloadedLengthFromOffsetInternal(notLoadedBytesRanges, offset, length);
+                if (demand == null || demand.operation == this && demand.isCurrent()) {
+                    // Cached reads still advance the playback cursor and refill the
+                    // request window, including seeks that keep the data source open.
+                    if (demand != null && demand.stream instanceof FileStreamLoadOperation
+                            && !cancelledByUser) {
+                        updatePlaybackStreamOffset((FileStreamLoadOperation) demand.stream, offset,
+                                demand.openGeneration, demand.seekSerial, true);
+                    }
+                    result[0] = getDownloadedLengthFromOffsetInternal(notLoadedBytesRanges, offset, length);
+                    if (state == stateFinished) result[1] = 1;
+                }
             } catch (Throwable e) {
                 FileLog.e(e);
                 result[0] = 0;
+            } finally {
+                countDownLatch.countDown();
             }
-            if (state == stateFinished) {
-                result[1] = 1;
-            }
-            countDownLatch.countDown();
         });
         try {
             countDownLatch.await();
-        } catch (Exception ignore) {
-
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
         return result;
     }
@@ -768,12 +1405,36 @@ public class FileLoadOperation {
     }
 
     protected void removeStreamListener(final FileLoadOperationStream operation) {
+        final int generation = operation instanceof FileStreamLoadOperation ? ((FileStreamLoadOperation) operation).getOpenGeneration() : -1;
         Utilities.stageQueue.postRunnable(() -> {
+            if (operation instanceof FileStreamLoadOperation && playbackStream == operation && playbackStreamGeneration > generation) {
+                return; // A newer binding on this file has already replaced this close.
+            }
             if (streamListeners == null) {
                 return;
             }
             FileLog.e("FileLoadOperation " + getFileName() + " removing stream listener " + stream);
             streamListeners.remove(operation);
+            if (playbackStream == operation) {
+                if (state == stateDownloading && started && requestInfos != null && notLoadedBytesRanges != null
+                        && !FileLoader.isCurrentVideoDownload(currentAccount, getFileName())
+                        && !FileLoader.isRetainedDownloadTarget(currentAccount, getFileName())
+                        && (!requestInfos.isEmpty() || !delayedRequestInfos.isEmpty())) {
+                    clearOperation(null, false, false);
+                    priorityRequestInfo = null;
+                }
+                long retainedOffset = FileLoader.isRetainedDownloadTarget(currentAccount, getFileName())
+                        && playbackStreamOffset >= 0 ? playbackStreamOffset / 4096 * 4096 : 0;
+                playbackStream = null;
+                playbackReadStream = null;
+                playbackStreamOffset = -1;
+                playbackUrgentOffset = -1;
+                streamStartOffset = retainedOffset;
+                streamPriorityStartOffset = 0;
+                if (!FileLoader.isVideoPlaybackActive() && state == stateDownloading && started && !paused) {
+                    startDownloadRequest(-1);
+                }
+            }
         });
     }
 
@@ -785,16 +1446,42 @@ public class FileLoadOperation {
     }
 
     public void pause() {
+        pause(false);
+    }
+
+    public void pause(boolean cancelRequests) {
         if (state != stateDownloading) {
             return;
         }
         paused = true;
         Utilities.stageQueue.postRunnable(() -> {
-            if (isStory) {
+            if (!paused) {
+                return;
+            }
+            if (cancelRequests || isStory) {
                 if (BuildVars.LOGS_ENABLED) {
                     FileLog.d("debug_loading:" + cacheFileFinal.getName() + " pause operation, clear requests");
                 }
-                clearOperation(null, false, true);
+                if (!requestInfos.isEmpty() || !delayedRequestInfos.isEmpty()) {
+                    if (cancelRequests && isPreloadVideoOperation) {
+                        // Cancelled preload chunks must become eligible again,
+                        // including the final moov chunk's request budget.
+                        for (RequestInfo info : requestInfos) {
+                            preloadNotRequestedBytesCount += info.chunkSize;
+                            if (nextPreloadDownloadOffset != -1) {
+                                nextPreloadDownloadOffset = Math.min(nextPreloadDownloadOffset, info.offset);
+                            }
+                        }
+                        for (RequestInfo info : delayedRequestInfos) {
+                            preloadNotRequestedBytesCount += info.chunkSize;
+                            if (nextPreloadDownloadOffset != -1) {
+                                nextPreloadDownloadOffset = Math.min(nextPreloadDownloadOffset, info.offset);
+                            }
+                        }
+                    }
+                    clearOperation(null, false, !cancelRequests);
+                    priorityRequestInfo = null;
+                }
             } else {
                 for (int i = 0; i < requestInfos.size(); i++) {
                     ConnectionsManager.getInstance(currentAccount).failNotRunningRequest(requestInfos.get(i).requestToken);
@@ -804,10 +1491,25 @@ public class FileLoadOperation {
     }
 
     public boolean start() {
-        return start(stream, streamOffset, streamPriority);
+        if (stream instanceof FileStreamLoadOperation && (streamOpenGeneration != ((FileStreamLoadOperation) stream).getOpenGeneration()
+                || streamPlaybackSeekSerial != playbackSeekSerial)) {
+            // A queue restart is not a new player read/open demand.
+            return start(null, 0, false, -1, playbackSeekSerial);
+        }
+        return start(stream, streamOffset, streamPriority, streamOpenGeneration, streamPlaybackSeekSerial);
     }
 
     public boolean start(final FileLoadOperationStream stream, final long streamOffset, final boolean streamPriority) {
+        return start(stream, streamOffset, streamPriority,
+                stream instanceof FileStreamLoadOperation ? ((FileStreamLoadOperation) stream).getOpenGeneration() : -1, playbackSeekSerial);
+    }
+
+    private boolean start(final FileLoadOperationStream stream, final long streamOffset, final boolean streamPriority, final int playbackOpenGeneration, final int seekSerial) {
+        if (cancelledByUser || FileLoader.isFileDeletionPending(currentAccount, getFileName())) return false;
+        if (!FileLoader.isDownloadAllowed(currentAccount, getFileName())) {
+            pause(true);
+            return false;
+        }
         Log.i("yssz","start =");
         startTime = System.currentTimeMillis();
         updateParams();
@@ -830,25 +1532,26 @@ public class FileLoadOperation {
                 currentMaxDownloadRequests = bigChunk ? maxDownloadRequestsBig : maxDownloadRequests;
             }
         }
-        if (TgUtilsKt.getMaxDownloadRequest() > 0) {
-            currentMaxDownloadRequests = TgUtilsKt.getMaxDownloadRequest();
-        }
-        currentMaxRequestCount = currentMaxDownloadRequests;
+        currentMaxDownloadRequests = getDownloadRequestLimit();
         final boolean alreadyStarted = state != stateIdle;
         final boolean wasPaused = paused;
         paused = false;
         Log.i("yssz","currentMaxDownloadRequests ="+currentMaxDownloadRequests);
         if (stream != null) {
             Utilities.stageQueue.postRunnable(() -> {
+                if (seekSerial != playbackSeekSerial || stream instanceof FileStreamLoadOperation && playbackOpenGeneration != ((FileStreamLoadOperation) stream).getOpenGeneration()) {
+                    if (alreadyStarted) startDownloadRequest(-1);
+                    return;
+                }
                 if (streamListeners == null) {
                     streamListeners = new ArrayList<>();
                 }
-                if (streamPriority) {
+                if (streamPriority && playbackStream == null && !FileLoader.isVideoPlaybackActive()) {
                     long offset = (streamOffset / (long) currentDownloadChunkSize) * (long) currentDownloadChunkSize;
                     if (priorityRequestInfo != null && priorityRequestInfo.offset != offset) {
                         requestInfos.remove(priorityRequestInfo);
-                        requestedBytesCount -= currentDownloadChunkSize;
-                        removePart(notRequestedBytesRanges, priorityRequestInfo.offset, priorityRequestInfo.offset + currentDownloadChunkSize);
+                        requestedBytesCount -= priorityRequestInfo.chunkSize;
+                        removePart(notRequestedBytesRanges, priorityRequestInfo.offset, priorityRequestInfo.offset + priorityRequestInfo.chunkSize);
                         if (priorityRequestInfo.requestToken != 0) {
                             ConnectionsManager.getInstance(currentAccount).cancelRequest(priorityRequestInfo.requestToken, true);
                             requestsCount--;
@@ -862,7 +1565,12 @@ public class FileLoadOperation {
                         streamPriorityStartOffset = offset;
                     }
                 } else {
-                    streamStartOffset = streamOffset / currentDownloadChunkSize * currentDownloadChunkSize;
+                    if (stream instanceof FileStreamLoadOperation) {
+                        updatePlaybackStreamOffset((FileStreamLoadOperation) stream, streamOffset,
+                                playbackOpenGeneration, seekSerial, false);
+                    } else if (playbackStream == null && !FileLoader.isVideoPlaybackActive()) {
+                        streamStartOffset = streamOffset / currentDownloadChunkSize * currentDownloadChunkSize;
+                    }
                 }
                 if (!streamListeners.contains(stream)) {
                     streamListeners.add(stream);
@@ -891,7 +1599,8 @@ public class FileLoadOperation {
             return false;
         }
 
-        streamStartOffset = streamOffset / currentDownloadChunkSize * currentDownloadChunkSize;
+        streamStartOffset = stream instanceof FileStreamLoadOperation ? streamOffset / 4096 * 4096 :
+                streamOffset / currentDownloadChunkSize * currentDownloadChunkSize;
 
         if (allowDisordererFileSave && totalBytesCount > 0 && totalBytesCount > currentDownloadChunkSize) {
             notLoadedBytesRanges = new ArrayList<>();
@@ -1319,6 +2028,33 @@ public class FileLoadOperation {
         cancel(false);
     }
 
+    /** Terminal for this operation; late reference/queue callbacks cannot restart it. */
+    public boolean cancelByUser() {
+        if (cancelledByUser || preFinished || state == stateFinished || state == stateFailed || state == stateCancelling || state == stateCanceled) return false;
+        cancelledByUser = true;
+        paused = true;
+        cancel();
+        return true;
+    }
+
+    /** Terminal cancellation; cleanup runs behind all previously queued disk writes/renames. */
+    public void cancelAndDelete(Runnable deleteFiles) {
+        cancelledByUser = true;
+        paused = true;
+        Utilities.stageQueue.postRunnable(() -> {
+            cancelRequests(null);
+            onFail(false, 1);
+            filesQueue.postRunnable(deleteFiles);
+        });
+    }
+
+    /** filesQueue only, after terminal cancellation has closed the operation's streams. */
+    public ArrayList<File> getFilesForDeletion() {
+        ArrayList<File> files = new ArrayList<>();
+        Collections.addAll(files, cacheFileFinal, cacheFileTemp, cacheFileGzipTemp, cacheFileParts, cacheFilePreload, cacheIvTemp);
+        return files;
+    }
+
     private void cancel(boolean deleteFiles) {
         Utilities.stageQueue.postRunnable(() -> {
             if (state != stateFinished && state != stateFailed) {
@@ -1380,6 +2116,9 @@ public class FileLoadOperation {
     }
 
     private void cancelRequests(Runnable fullyCancelled) {
+        DownloadTrafficAudit.onRequestsCleared(getInFlightRequestCount());
+        if (getInFlightRequestCount() > 0 && DownloadTrafficAudit.shouldLogOperation("cancel", currentAccount, getFileName()))
+            DownloadTrafficAudit.event("cancel_requests", currentAccount, getFileName(), getDownloadAuditState());
         FileLog.d("cancelRequests" + (fullyCancelled != null ? " with callback" : ""));
         if (requestInfos != null) {
             int[] waitingForCancelledCount = new int[1];
@@ -1415,11 +2154,14 @@ public class FileLoadOperation {
             }
             for (int i = 0; i < 2; i++) {
                 int connectionType = i == 0 ? ConnectionsManager.ConnectionTypeDownload : ConnectionsManager.ConnectionTypeDownload2;
-                if (waitingDownloadSize[i] > 1024 * 1024)  {
+                if (waitingDownloadSize[i] > 1024 * 1024 && !FileLoader.isVideoPlaybackActive()) {
                     int datacenterId = isCdn ? cdnDatacenterId : this.datacenterId;
                     ConnectionsManager.getInstance(currentAccount).discardConnection(datacenterId, connectionType);
                 }
             }
+            if (fullyCancelled != null && waitingForCancelledCount[0] == 0) fullyCancelled.run();
+        } else if (fullyCancelled != null) {
+            fullyCancelled.run();
         }
     }
 
@@ -1510,10 +2252,11 @@ public class FileLoadOperation {
     }
 
     private void onFinishLoadingFile(final boolean increment, int finishCode, boolean preload) {
-        if (state != stateDownloading && state != stateCancelling) {
+        if (cancelledByUser || state != stateDownloading && state != stateCancelling) {
             return;
         }
         state = stateFinished;
+        DownloadBenchmark.onDownloadEnded(this);
         notifyStreamListeners();
         cleanup();
         if (isPreloadVideoOperation || preload) {
@@ -1541,6 +2284,7 @@ public class FileLoadOperation {
             final File cacheFilePreloadFinal = cacheFilePreload;
             final File cacheFileTempFinal = cacheFileTemp;
             filesQueue.postRunnable(() -> {
+                if (cancelledByUser) return;
                 if (cacheIvTempFinal != null) {
                     cacheIvTempFinal.delete();
                 }
@@ -1643,6 +2387,7 @@ public class FileLoadOperation {
                     }
                 }
                 Utilities.stageQueue.postRunnable(() -> {
+                    if (cancelledByUser) return;
                     if (BuildVars.LOGS_ENABLED) {
                         FileLog.d("finished downloading file to " + cacheFileFinal + " time = " + (System.currentTimeMillis() - startTime) + " dc = " + datacenterId + " size = " + AndroidUtilities.formatFileSize(totalBytesCount));
                     }
@@ -1672,7 +2417,8 @@ public class FileLoadOperation {
 
     }
 
-    private void delayRequestInfo(RequestInfo requestInfo) {
+    private void delayRequestInfo(RequestInfo requestInfo, String reason) {
+        if (requestInfo.requestTiming != null) requestInfo.requestTiming.processingDeferred(android.os.SystemClock.elapsedRealtime(), reason);
         delayedRequestInfos.add(requestInfo);
         if (requestInfo.response != null) {
             requestInfo.response.disableFree = true;
@@ -1784,10 +2530,12 @@ public class FileLoadOperation {
             return false;
         }
         requestInfos.remove(requestInfo);
+        if (error == null && requestInfo.requestTiming != null) requestInfo.requestTiming.processingStarted(android.os.SystemClock.elapsedRealtime());
+        if (error != null && !cancelledByUser && !requestInfo.cancelled) auditRequestError(requestInfo, error);
         if (error == null) {
             try {
                 if (notLoadedBytesRanges == null && downloadedBytes != requestInfo.offset) {
-                    delayRequestInfo(requestInfo);
+                    delayRequestInfo(requestInfo, "sequential_order");
                     return false;
                 }
                 NativeByteBuffer bytes;
@@ -1810,7 +2558,7 @@ public class FileLoadOperation {
                     long fileOffset = cdnCheckPart * cdnChunkCheckSize;
                     TLRPC.TL_fileHash hash = cdnHashes != null ? cdnHashes.get(fileOffset) : null;
                     if (hash == null) {
-                        delayRequestInfo(requestInfo);
+                        delayRequestInfo(requestInfo, "cdn_hash");
                         requestFileOffsets(fileOffset);
                         return true;
                     }
@@ -1983,6 +2731,15 @@ public class FileLoadOperation {
                     }
                 }
 
+                if (requestInfo.requestTiming != null) {
+                    long processedAt = android.os.SystemClock.elapsedRealtime();
+                    requestInfo.requestTiming.processingFinished(processedAt);
+                    if (requestInfo.requestTiming.processingDuration(processedAt) >= 250
+                            && DownloadTrafficAudit.shouldLogOperation("processing_timing", currentAccount, getFileName())) {
+                        DownloadTrafficAudit.event("chunk_processing_timing", currentAccount, getFileName(),
+                                "offset=" + requestInfo.offset + " " + getRequestTimingAudit(requestInfo, processedAt));
+                    }
+                }
                 for (int a = 0; a < delayedRequestInfos.size(); a++) {
                     RequestInfo delayedRequestInfo = delayedRequestInfos.get(a);
                     if (notLoadedBytesRanges != null || downloadedBytes == delayedRequestInfo.offset) {
@@ -2009,6 +2766,8 @@ public class FileLoadOperation {
                     startDownloadRequest(requestInfo.connectionType);
                 }
             } catch (Exception e) {
+                DownloadTrafficAudit.anomaly("chunk_processing_failed", currentAccount, getFileName(),
+                        "type=" + e.getClass().getSimpleName() + " offset=" + requestInfo.offset + " " + getDownloadAuditState());
                 FileLog.e(e, !AndroidUtilities.isFilNotFoundException(e) && !AndroidUtilities.isENOSPC(e));
                 if (AndroidUtilities.isENOSPC(e)) {
                     onFail(false, -1);
@@ -2025,15 +2784,11 @@ public class FileLoadOperation {
                     requestInfo.whenCancelled.run();
                 }
                 removePart(notRequestedBytesRanges, requestInfo.offset, requestInfo.offset + requestInfo.chunkSize);
+                android.util.Log.e("FileLoadOp", "LIMIT_INVALID [" + fileName + "] error=" + error.text + ", code=" + error.code + ", curMaxReqs=" + currentMaxDownloadRequests + ", chunkSize=" + currentDownloadChunkSize);
                 if (!forceSmallChunk) {
                     forceSmallChunk = true;
                     currentDownloadChunkSize =  1024 * 32;
                     currentMaxDownloadRequests = 4;
-                    currentMaxRequestCount = currentMaxDownloadRequests;
-                    if (System.currentTimeMillis() - lastToastTime > 30 * 60 * 1000) {
-                        lastToastTime = System.currentTimeMillis();
-                        CommonFunKt.showToast("download error error" + error);
-                    }
                     Log.e("yssz", "download error error" + error);
                 }
                 startDownloadRequest(requestInfo.connectionType);
@@ -2092,6 +2847,11 @@ public class FileLoadOperation {
     protected void onFail(boolean thread, final int reason) {
         cleanup();
         state = reason == 1 ? stateCanceled : stateFailed;
+        if (reason != 1) DownloadTrafficAudit.anomaly(fileReferenceRefreshFailed ? "file_reference_failed" : "download_failed", currentAccount, getFileName(),
+                "reason=" + reason + " state=" + state + " started=" + started + " loadedBytes=" + downloadedBytes
+                        + " totalBytes=" + totalBytesCount + " dc=" + datacenterId + " cdn=" + isCdn
+                        + " readOffset=" + playbackStreamOffset + " seekSerial=" + playbackSeekSerial);
+        DownloadBenchmark.onDownloadEnded(this);
         if (delegate != null) {
             if (BuildVars.LOGS_ENABLED) {
                 long time = startTime == 0 ? 0 : (System.currentTimeMillis() - startTime);
@@ -2118,6 +2878,10 @@ public class FileLoadOperation {
     }
 
     public void clearOperation(RequestInfo currentInfo, boolean preloadChanged, boolean acceptChunksAfterCancel) {
+        DownloadTrafficAudit.onRequestsCleared(getInFlightRequestCount());
+        if (getInFlightRequestCount() > 0 && DownloadTrafficAudit.shouldLogOperation("clear", currentAccount, getFileName()))
+            DownloadTrafficAudit.event("clear_requests", currentAccount, getFileName(),
+                    "keepLate=" + acceptChunksAfterCancel + " preloadChanged=" + preloadChanged + " " + getDownloadAuditState());
         long minOffset = Long.MAX_VALUE;
         int[] waitingDownloadSize = new int[2];
         for (int a = 0; a < requestInfos.size(); a++) {
@@ -2149,6 +2913,10 @@ public class FileLoadOperation {
                     ConnectionsManager.getInstance(currentAccount).cancelRequest(info.requestToken, true);
                     info.cancelled = true;
                 }
+            } else {
+                // Local preload reads also have posted callbacks and must not
+                // write a range after it was returned for a different profile.
+                info.cancelled = true;
             }
         }
         for (int i = 0; i < 2; i++) {
@@ -2207,35 +2975,78 @@ public class FileLoadOperation {
     }
 
     protected void startDownloadRequest(int useConnectionType) {
+        if (cancelledByUser || FileLoader.isFileDeletionPending(currentAccount, getFileName()) || appliedPlaybackSeekSerial != playbackSeekSerial
+                || confirmedPlaybackSeekSerial != playbackSeekSerial) return;
         if (BuildVars.DEBUG_PRIVATE_VERSION) {
             if (Utilities.stageQueue != null && Utilities.stageQueue.getHandler() != null && Thread.currentThread() != Utilities.stageQueue.getHandler().getLooper().getThread()) {
                 throw new RuntimeException("Wrong thread!!!");
             }
         }
+        if (!FileLoader.isDownloadAllowed(currentAccount, getFileName())) {
+            DownloadTrafficAudit.onRequestBlocked();
+            return;
+        }
+        // Closing/reopening a data source invalidates its queued work immediately.
+        // Wait for the latest open/read demand instead of filling the previous window.
+        if (isPlaybackReadPending()) {
+            return;
+        }
+        if (FileLoader.isCurrentVideoDownload(currentAccount, getFileName()) && playbackStream == null) {
+            return;
+        }
         if (BuildVars.LOGS_ENABLED && FULL_LOGS) {
             FileLog.d(fileName + " startDownloadRequest");
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastLogParamsTime > 2000) {
+            lastLogParamsTime = now;
+            android.util.Log.d("FileLoadOp", "download [" + fileName + "] chunk=" + currentDownloadChunkSize / 1024 + "KB, curMaxReqs=" + currentMaxDownloadRequests + ", activeReqs=" + requestInfos.size() + ", delayedReqs=" + delayedRequestInfos.size() + ", totalSize=" + totalBytesCount + ", downloaded=" + downloadedBytes + ", boost=" + TgUtilsKt.getDownloadBoostEnabled() + ", forceSmall=" + forceSmallChunk);
         }
         if (state == stateCancelling) {
             state = stateDownloading;
         }
+        // A queued/initializing operation may have bound its actual read before ranges were ready.
+        if (playbackStream instanceof FileStreamLoadOperation) {
+            reconcilePlaybackSeekRequests(playbackStreamOffset, playbackSeekSerial);
+        }
+        boolean playbackBuffering = isPlaybackBuffering();
+        boolean playbackDownloading = playbackStream != null;
+        int requestLimit = getPlaybackRequestLimit();
         if (paused || reuploadingCdn || state != stateDownloading || requestingReference ||
-                (!isStory && streamPriorityStartOffset == 0 && (!nextPartWasPreloaded && (requestInfos.size() + delayedRequestInfos.size() >= currentMaxDownloadRequests))) ||
+                (!isStory && (playbackDownloading || streamPriorityStartOffset == 0) && (!nextPartWasPreloaded && (requestInfos.size() + delayedRequestInfos.size() >= requestLimit))) ||
                 (isPreloadVideoOperation && (requestedBytesCount > preloadMaxBytes || moovFound != 0 && requestInfos.size() > 0))) {
             if (BuildVars.LOGS_ENABLED && FULL_LOGS) {
                 FileLog.d(fileName + "can't start request wrong state: paused=" + paused + " reuploadingCdn=" + reuploadingCdn + " state=" + state + " requestingReference=" + requestingReference);
             }
             return;
         }
+        if (getPlaybackPrefetchRemainingBytes() < 4096) return;
+        DownloadBenchmark.onOperationReady(this);
+        requestLimit = getPlaybackRequestLimit();
         int count = 1;
         if (isStory) {
-            count = Math.max(0, currentMaxDownloadRequests - requestInfos.size());
+            count = Math.max(0, requestLimit - requestInfos.size() - delayedRequestInfos.size());
         } else {
-            if (streamPriorityStartOffset == 0 && !nextPartWasPreloaded && (!isPreloadVideoOperation || moovFound != 0) && totalBytesCount > 0) {
-                count = Math.max(0, currentMaxDownloadRequests - requestInfos.size());
+            if ((playbackDownloading || streamPriorityStartOffset == 0) && !nextPartWasPreloaded && (!isPreloadVideoOperation || moovFound != 0)) {
+                if (totalBytesCount > 0) {
+                    count = Math.max(0, requestLimit - requestInfos.size() - delayedRequestInfos.size());
+                } else if (TgUtilsKt.getDownloadBoostEnabled()) {
+                    count = Math.max(0, Math.min(4, requestLimit) - requestInfos.size() - delayedRequestInfos.size());
+                }
             }
         }
 
         for (int a = 0; a < count; a++) {
+            if (cancelledByUser || paused || FileLoader.isFileDeletionPending(currentAccount, getFileName())
+                    || appliedPlaybackSeekSerial != playbackSeekSerial || confirmedPlaybackSeekSerial != playbackSeekSerial
+                    || !FileLoader.isDownloadAllowed(currentAccount, getFileName())) {
+                return;
+            }
+            if (isPlaybackReadPending()) {
+                return;
+            }
+            long prefetchRemaining = getPlaybackPrefetchRemainingBytes();
+            if (prefetchRemaining < 4096) return;
             long downloadOffset;
             if (isPreloadVideoOperation) {
                 if (moovFound != 0 && preloadNotRequestedBytesCount <= 0) {
@@ -2278,13 +3089,14 @@ public class FileLoadOperation {
                 preloadNotRequestedBytesCount -= currentDownloadChunkSize;
             } else {
                 if (notRequestedBytesRanges != null) {
-                    long streamOffset = streamPriorityStartOffset != 0 ? streamPriorityStartOffset : streamStartOffset;
+                    long streamOffset = playbackDownloading ? playbackStreamOffset / 4096 * 4096
+                            : streamPriorityStartOffset != 0 ? streamPriorityStartOffset : streamStartOffset;
                     int size = notRequestedBytesRanges.size();
                     long minStart = Long.MAX_VALUE;
                     long minStreamStart = Long.MAX_VALUE;
                     for (int b = 0; b < size; b++) {
                         Range range = notRequestedBytesRanges.get(b);
-                        if (streamOffset != 0) {
+                        if (streamOffset != 0 || playbackStreamOffset >= 0) {
                             if (range.start <= streamOffset && range.end > streamOffset) {
                                 minStreamStart = streamOffset;
                                 minStart = Long.MAX_VALUE;
@@ -2298,7 +3110,7 @@ public class FileLoadOperation {
                     }
                     if (minStreamStart != Long.MAX_VALUE) {
                         downloadOffset = minStreamStart;
-                    } else if (minStart != Long.MAX_VALUE) {
+                    } else if (minStart != Long.MAX_VALUE && !playbackDownloading) {
                         downloadOffset = minStart;
                     } else {
                         if (BuildVars.LOGS_ENABLED && FULL_LOGS) {
@@ -2322,15 +3134,23 @@ public class FileLoadOperation {
                 }
                 break;
             }
+            int requestChunkSize = getPlaybackRequestChunkSize(downloadOffset, playbackBuffering);
             if (!isPreloadVideoOperation && notRequestedBytesRanges != null) {
-                addPart(notRequestedBytesRanges, downloadOffset, downloadOffset + currentDownloadChunkSize, false);
+                for (Range range : notRequestedBytesRanges) {
+                    if (range.start <= downloadOffset && downloadOffset < range.end) {
+                        requestChunkSize = DownloadProfile.requestChunkSize(downloadOffset, requestChunkSize,
+                                Math.min(range.end - downloadOffset, prefetchRemaining));
+                        break;
+                    }
+                }
+                addPart(notRequestedBytesRanges, downloadOffset, downloadOffset + requestChunkSize, false);
                 if (BuildVars.LOGS_ENABLED && FULL_LOGS) {
                     FileLog.d(fileName + " add part " + downloadOffset + " " + (downloadOffset + currentDownloadChunkSize));
                     FileLog.d(fileName + " notRequestedBytesRanges=" + notRequestedBytesRanges);
                 }
             }
 
-            boolean isLast = totalBytesCount <= 0 || a == count - 1 || totalBytesCount > 0 && downloadOffset + currentDownloadChunkSize >= totalBytesCount;
+            boolean isLast = totalBytesCount <= 0 || a == count - 1 || totalBytesCount > 0 && downloadOffset + requestChunkSize >= totalBytesCount;
             final TLObject request;
             int connectionType;
             if (useConnectionType == -1) {
@@ -2345,7 +3165,7 @@ public class FileLoadOperation {
                 TLRPC.TL_upload_getCdnFile req = new TLRPC.TL_upload_getCdnFile();
                 req.file_token = cdnToken;
                 req.offset = downloadOffset;
-                req.limit = currentDownloadChunkSize;
+                req.limit = requestChunkSize;
                 request = req;
                 flags |= ConnectionsManager.RequestFlagEnableUnauthorized;
             } else {
@@ -2353,40 +3173,42 @@ public class FileLoadOperation {
                     TLRPC.TL_upload_getWebFile req = new TLRPC.TL_upload_getWebFile();
                     req.location = webLocation;
                     req.offset = (int) downloadOffset;
-                    req.limit = currentDownloadChunkSize;
+                    req.limit = requestChunkSize;
                     request = req;
                 } else {
                     TLRPC.TL_upload_getFile req = new TLRPC.TL_upload_getFile();
                     req.location = location;
                     req.offset = downloadOffset;
-                    req.limit = currentDownloadChunkSize;
+                    req.limit = requestChunkSize;
                     req.cdn_supported = true;
                     request = req;
                 }
             }
-            requestedBytesCount += currentDownloadChunkSize;
+            requestedBytesCount += requestChunkSize;
             final RequestInfo requestInfo = new RequestInfo();
             requestInfos.add(requestInfo);
             requestInfo.offset = downloadOffset;
-            requestInfo.chunkSize = currentDownloadChunkSize;
+            requestInfo.chunkSize = requestChunkSize;
             requestInfo.forceSmallChunk = forceSmallChunk;
             requestInfo.connectionType = connectionType;
 
             if (!isPreloadVideoOperation && supportsPreloading && preloadStream != null && preloadedBytesRanges != null) {
                 PreloadRange range = preloadedBytesRanges.get(requestInfo.offset);
-                if (range != null) {
+                if (range != null && range.length >= requestInfo.chunkSize) {
                     requestInfo.response = new TLRPC.TL_upload_file();
                     try {
                         if (BuildVars.DEBUG_VERSION && range.length > Integer.MAX_VALUE) {
                             throw new RuntimeException("cast long to integer");
                         }
-                        NativeByteBuffer buffer = new NativeByteBuffer((int) range.length);
+                        NativeByteBuffer buffer = new NativeByteBuffer(requestInfo.chunkSize);
                         preloadStream.seek(range.fileOffset);
                         preloadStream.getChannel().read(buffer.buffer);
                         buffer.buffer.position(0);
                         requestInfo.response.bytes = buffer;
                         Utilities.stageQueue.postRunnable(() -> {
-                            processRequestResult(requestInfo, null);
+                            if (!cancelledByUser && !requestInfo.cancelled && requestInfos.contains(requestInfo)) {
+                                processRequestResult(requestInfo, null);
+                            }
                             requestInfo.response.freeResources();
                         });
                         continue;
@@ -2396,7 +3218,7 @@ public class FileLoadOperation {
                 }
             }
 
-            if (streamPriorityStartOffset != 0) {
+            if (streamPriorityStartOffset != 0 && !playbackDownloading) {
                 if (BuildVars.DEBUG_VERSION) {
                     FileLog.d("frame get offset = " + streamPriorityStartOffset);
                 }
@@ -2415,14 +3237,95 @@ public class FileLoadOperation {
                 requestInfo.requestStartTime = System.currentTimeMillis();
             }
             flags |= ConnectionsManager.RequestFlagListenAfterCancel;
+            requestInfo.benchmarkGeneration = DownloadBenchmark.getRequestGeneration(this);
+            requestInfo.benchmarkSentAt = android.os.SystemClock.elapsedRealtime();
+            requestInfo.playbackBytesAtSend = downloadedBytes;
+            requestInfo.requestTiming = DownloadTrafficAudit.isWatching() ? new RequestTiming(requestInfo.benchmarkSentAt) : null;
+            requestInfo.playbackSeekSerial = playbackSeekSerial;
+            long urgentOffset = playbackUrgentOffset >= 0 ? playbackUrgentOffset : playbackStreamOffset;
+            boolean urgentRequest = playbackDownloading && urgentOffset >= requestInfo.offset
+                    && urgentOffset - requestInfo.offset < requestInfo.chunkSize;
+            DownloadTrafficAudit.onRequestSent(currentAccount, getFileName(), requestInfo.offset, requestInfo.chunkSize,
+                    urgentRequest, playbackBuffering);
+            if (playbackDownloading && playbackSeekSerial > 0 && auditSeekRequestSerial != playbackSeekSerial) {
+                auditSeekRequestSerial = playbackSeekSerial;
+                DownloadTrafficAudit.event("seek_first_request", currentAccount, getFileName(),
+                        "serial=" + playbackSeekSerial + " offset=" + requestInfo.offset
+                                + " actualKB=" + requestInfo.chunkSize / 1024
+                                + " sinceSeekMs=" + (requestInfo.benchmarkSentAt - auditSeekStartedAt));
+            }
+            if (auditFirstRequestAt == 0 && FileLoader.isCurrentVideoDownload(currentAccount, getFileName())) {
+                auditFirstRequestAt = requestInfo.benchmarkSentAt;
+                DownloadTrafficAudit.event("video_first_request", currentAccount, getFileName(),
+                        "actualKB=" + requestInfo.chunkSize / 1024 + " urgent=" + urgentRequest + " " + getDownloadAuditState());
+            }
             int datacenterId = isCdn ? cdnDatacenterId : this.datacenterId;
             requestInfo.requestToken = ConnectionsManager.getInstance(currentAccount).sendRequestSync(request, (response, error) -> {
+                long received = response instanceof TLRPC.TL_upload_file && ((TLRPC.TL_upload_file) response).bytes != null ? ((TLRPC.TL_upload_file) response).bytes.limit() :
+                        response instanceof TLRPC.TL_upload_cdnFile && ((TLRPC.TL_upload_cdnFile) response).bytes != null ? ((TLRPC.TL_upload_cdnFile) response).bytes.limit() :
+                        response instanceof TLRPC.TL_upload_webFile && ((TLRPC.TL_upload_webFile) response).bytes != null ? ((TLRPC.TL_upload_webFile) response).bytes.limit() : 0;
+                if (received > 0) {
+                    if (requestInfo.connectionType == ConnectionsManager.ConnectionTypeDownload) {
+                        auditDownload1CallbackAt = android.os.SystemClock.elapsedRealtime(); auditDownload1PayloadBytes += received;
+                    } else if (requestInfo.connectionType == ConnectionsManager.ConnectionTypeDownload2) {
+                        auditDownload2CallbackAt = android.os.SystemClock.elapsedRealtime(); auditDownload2PayloadBytes += received;
+                    }
+                }
+                DownloadTrafficAudit.onFileBytes(currentAccount, getFileName(), received, cancelledByUser || requestInfo.cancelled,
+                        requestInfo.benchmarkSentAt);
+                boolean coversRead = received > 0 && requestInfo.offset <= playbackStreamOffset
+                        && playbackStreamOffset - requestInfo.offset < received && !isPlaybackReadPending();
+                if (received > 0 && !cancelledByUser && !requestInfo.cancelled && requestInfo.playbackSeekSerial > 0
+                        && requestInfo.playbackSeekSerial == playbackSeekSerial && auditSeekPayloadSerial != playbackSeekSerial) {
+                    auditSeekPayloadSerial = playbackSeekSerial;
+                    DownloadTrafficAudit.event("seek_first_payload", currentAccount, getFileName(),
+                            "serial=" + playbackSeekSerial + " offset=" + requestInfo.offset
+                                    + " bytes=" + received + " coversRead=" + coversRead + " readOffset=" + playbackStreamOffset
+                                    + " responseMs=" + (android.os.SystemClock.elapsedRealtime() - requestInfo.benchmarkSentAt)
+                                    + " sinceSeekMs=" + (android.os.SystemClock.elapsedRealtime() - auditSeekStartedAt));
+                }
+                if (coversRead && !cancelledByUser && !requestInfo.cancelled && requestInfo.playbackSeekSerial > 0
+                        && requestInfo.playbackSeekSerial == playbackSeekSerial && auditSeekTargetPayloadSerial != playbackSeekSerial) {
+                    auditSeekTargetPayloadSerial = playbackSeekSerial;
+                    DownloadTrafficAudit.event("seek_target_payload", currentAccount, getFileName(),
+                            "serial=" + playbackSeekSerial + " readOffset=" + playbackStreamOffset + " offset=" + requestInfo.offset
+                                    + " bytes=" + received + " responseMs=" + (android.os.SystemClock.elapsedRealtime() - requestInfo.benchmarkSentAt)
+                                    + " sinceSeekMs=" + (android.os.SystemClock.elapsedRealtime() - auditSeekStartedAt)
+                                    + " timing={" + getRequestTimingAudit(requestInfo, android.os.SystemClock.elapsedRealtime()) + "}");
+                }
+                if (received > 0 && !cancelledByUser && !requestInfo.cancelled && !auditFirstPayloadLogged
+                        && FileLoader.isCurrentVideoDownload(currentAccount, getFileName())) {
+                    auditFirstPayloadLogged = true;
+                    DownloadTrafficAudit.event("video_first_payload", currentAccount, getFileName(),
+                            "sinceFirstRequestMs=" + (auditFirstRequestAt > 0 ? android.os.SystemClock.elapsedRealtime() - auditFirstRequestAt : -1)
+                                    + " responseMs=" + (android.os.SystemClock.elapsedRealtime() - requestInfo.benchmarkSentAt)
+                                    + " bytes=" + received);
+                }
+                if (cancelledByUser) {
+                    if (requestInfo.whenCancelled != null) requestInfo.whenCancelled.run();
+                    return;
+                }
                 if (requestInfo.cancelled) {
                     FileLog.e("received chunk but definitely cancelled offset=" + requestInfo.offset + " size=" + requestInfo.chunkSize + " token=" + requestInfo.requestToken);
                     return;
                 }
                 if (requestInfo.cancelling) {
                     FileLog.e("received cancelled chunk after cancelRequests! offset=" + requestInfo.offset + " size=" + requestInfo.chunkSize + " token=" + requestInfo.requestToken);
+                }
+                long callbackAt = android.os.SystemClock.elapsedRealtime();
+                if (requestInfo.requestTiming != null && callbackAt - requestInfo.benchmarkSentAt >= 2000
+                        && (error == null || error.code != -2000)
+                        && DownloadTrafficAudit.shouldLogOperation("request_timing_" + requestInfo.connectionType, currentAccount, getFileName())) {
+                    DownloadTrafficAudit.event("request_timing", currentAccount, getFileName(),
+                            "offset=" + requestInfo.offset + " bytes=" + received + " requestedBytes=" + requestInfo.chunkSize
+                                    + " result=" + (error == null ? "OK" : DownloadTrafficAudit.safeErrorName(error.text))
+                                    + " context=" + getDownloadBenchmarkContext() + " " + getRequestTimingAudit(requestInfo, callbackAt));
+                }
+                if (error != null) {
+                    auditRequestError(requestInfo, error);
+                    DownloadBenchmark.onNetworkError(this, requestInfo.benchmarkGeneration);
+                } else {
+                    if (received > 0) DownloadBenchmark.onNetworkBytes(this, requestInfo.benchmarkGeneration, requestInfo.benchmarkSentAt, received);
                 }
                 if (!requestInfos.contains(requestInfo)) {
                     if (!cancelledRequestInfos.contains(requestInfo)) {
@@ -2504,6 +3407,9 @@ public class FileLoadOperation {
                         processRequestResult(requestInfo, error);
                     } else {
                         isCdn = true;
+                        // Each CDN response is verified against one hash block.
+                        // Keep boosted downloads within that verification unit.
+                        currentDownloadChunkSize = Math.min(currentDownloadChunkSize, cdnChunkCheckSize);
                         if (notCheckedCdnRanges == null) {
                             notCheckedCdnRanges = new ArrayList<>();
                             notCheckedCdnRanges.add(new Range(0, maxCdnParts));
@@ -2579,7 +3485,7 @@ public class FileLoadOperation {
                         requestInfo.whenCancelled.run();
                     }
                 }
-            }, null, null, flags, datacenterId, connectionType, isLast);
+            }, null, null, flags, datacenterId, connectionType, isLast, requestInfo.requestTiming);
             if (BuildVars.LOGS_ENABLED) {
                 FileLog.d("debug_loading: " + cacheFileFinal.getName() + " dc=" + datacenterId + " send reqId " + requestInfo.requestToken + " offset=" + requestInfo.offset + " conType=" + connectionType + " priority=" + priority);
             }

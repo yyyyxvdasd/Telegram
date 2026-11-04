@@ -71,6 +71,15 @@ public class DispatchQueuePriority {
         threadPoolExecutor.remove(runnable);
     }
 
+    public Runnable changePriority(Runnable queuedTask, Runnable task, int priority) {
+        // Only requeue work that has not started. Running decodes must never be
+        // submitted a second time when another visible receiver joins them.
+        if (queuedTask != null && threadPoolExecutor.getQueue().remove(queuedTask)) {
+            return postRunnable(task, priority);
+        }
+        return queuedTask;
+    }
+
     public void pause() {
         if (pauseLatch == null) {
             pauseLatch = new CountDownLatch(1);

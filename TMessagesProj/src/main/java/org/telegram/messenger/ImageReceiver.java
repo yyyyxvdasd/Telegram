@@ -231,6 +231,22 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
     private boolean forceLoding;
     private long currentTime;
     private int fileLoadingPriority = FileLoader.PRIORITY_NORMAL;
+    private volatile boolean visibleMessageCover;
+    private volatile Object visibleMessageCoverWindowToken;
+
+    public void setVisibleMessageCover(boolean visible) {
+        Object token = visible && parentView != null ? parentView.getWindowToken() : null;
+        boolean changed = visibleMessageCover != visible || visibleMessageCoverWindowToken != token;
+        visibleMessageCoverWindowToken = token;
+        visibleMessageCover = visible;
+        if (changed) ImageLoader.onMessageCoverVisibilityChanged(this);
+    }
+
+    public Object getVisibleMessageCoverWindowToken() { return visibleMessageCoverWindowToken; }
+
+    public boolean isVisibleMessageCover() {
+        return visibleMessageCover;
+    }
 
     private int currentLayerNum;
     public boolean ignoreNotifications;

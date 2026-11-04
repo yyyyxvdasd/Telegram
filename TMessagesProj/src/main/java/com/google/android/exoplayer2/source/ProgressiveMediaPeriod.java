@@ -1082,6 +1082,8 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
           .setUri(uri)
           .setPosition(position)
           .setKey(customCacheKey)
+          // Telegram streaming uses the media time to distinguish probing from target reads.
+          .setCustomData("tg".equals(uri.getScheme()) ? Long.valueOf(seekTimeUs) : null)
           .setFlags(
               DataSpec.FLAG_DONT_CACHE_IF_LENGTH_UNKNOWN | DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
           .setHttpRequestHeaders(ICY_METADATA_HEADERS)

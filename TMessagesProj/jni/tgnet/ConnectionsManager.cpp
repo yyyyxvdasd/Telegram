@@ -2850,6 +2850,10 @@ void ConnectionsManager::processRequestQueue(uint32_t connectionTypes, uint32_t 
                 std::vector<std::unique_ptr<NetworkMessage>> array;
                 array.push_back(std::unique_ptr<NetworkMessage>(networkMessage));
                 sendMessagesToConnectionWithConfirmation(array, connection, false);
+                // Opt-in observation of the initial transport handoff; legacy callbacks are unchanged.
+                if ((request->requestFlags & RequestFlagObserveNativeDispatch) != 0) {
+                    request->onWriteToSocket();
+                }
                 break;
             }
             default:

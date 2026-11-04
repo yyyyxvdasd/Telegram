@@ -6,7 +6,10 @@ import android.graphics.Canvas;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.FrameLayout;
@@ -42,14 +45,23 @@ import org.telegram.ui.Cells.SharedAudioCell;
 import org.telegram.ui.Cells.SharedDocumentCell;
 import org.telegram.ui.FilteredSearchView;
 import org.telegram.ui.PhotoViewer;
+import org.telegram.custom.dialog.DownloadListOverlay;
 import org.telegram.ui.PremiumPreviewFragment;
 
-import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 
 public class SearchDownloadsContainer extends FrameLayout implements NotificationCenter.NotificationCenterDelegate {
 
     private final FlickerLoadingView loadingView;
+    private final FrameLayout completedDownloadsButton;
+    private static final String COMPLETED_BUTTON_X = "downloads_completed_button_x";
+    private static final String COMPLETED_BUTTON_Y = "downloads_completed_button_y";
+    private float completedButtonPositionX;
+    private float completedButtonPositionY;
+    private float completedButtonMinX, completedButtonMaxX, completedButtonMinY, completedButtonMaxY;
+    private boolean jumpToDownloading;
     StickerEmptyView emptyView;
     public RecyclerListView recyclerListView;
     DownloadsAdapter adapter = new DownloadsAdapter();
@@ -82,6 +94,25 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
 
     boolean checkingFilesExist;
 
+    private final Runnable refreshDownloadOrder = new Runnable() {
+        @Override
+        public void run() {
+            refreshVisibleDownloadCovers();
+            if (isShown() && !recyclerListView.isComputingLayout()) {
+                for (int i = 0; i < recyclerListView.getChildCount(); i++) {
+                    View child = recyclerListView.getChildAt(i);
+                    if (child instanceof Cell) ((Cell) child).sharedDocumentCell.updateFileExistIcon(false);
+                }
+            }
+            if (isShown() && uiCallback != null && !uiCallback.actionModeShowing()
+                    && recyclerListView.getScrollState() == RecyclerView.SCROLL_STATE_IDLE
+                    && !recyclerListView.isComputingLayout() && needsDownloadOrderUpdate()) {
+                update(true);
+            }
+            postDelayed(this, 1000);
+        }
+    };
+
     public SearchDownloadsContainer(BaseFragment fragment, int currentAccount) {
         super(fragment.getParentActivity());
         this.parentFragment = fragment;
@@ -92,9 +123,9 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
             protected void onLayout(boolean changed, int l, int t, int r, int b) {
                 super.onLayout(changed, l, t, r, b);
                 checkItemsFloodWait();
+                refreshVisibleDownloadCovers();
             }
         };
-        TgUtilsKt.setSDownloadRecView(new WeakReference(recyclerListView));
         ItemTouchHelper itemTouchHelper = new ItemTouchHelper(new TouchHelperCallback());
         itemTouchHelper.attachToRecyclerView(recyclerListView);
         addView(recyclerListView);
@@ -106,6 +137,11 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
         });
         recyclerListView.setAdapter(adapter);
         recyclerListView.setOnScrollListener(new RecyclerView.OnScrollListener() {
+            @Override
+            public void onScrolled(RecyclerView view, int dx, int dy) {
+                refreshVisibleDownloadCovers();
+            }
+
             @Override
             public void onScrollStateChanged(RecyclerView recyclerView, int newState) {
                 if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
@@ -157,6 +193,7 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
                         openInPhotoViewer = openInPhotoViewer || noforwards;
                     }
                     if (openInPhotoViewer) {
+                        if (DownloadListOverlay.openMedia(parentFragment, message)) return;
                         PhotoViewer.getInstance().setParentActivity(parentFragment);
 
                         ArrayList<MessageObject> documents = new ArrayList<>();
@@ -166,13 +203,16 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
                         return;
                     }
                     AndroidUtilities.openDocument(message, parentActivity, parentFragment);
-                } else if (!cell.isLoading()) {
+                } else if (!cell.isLoading() || !FileLoader.isVideoPlaybackActive() && FileLoader.hasRetainedDownloadTarget()
+                        && (!FileLoader.isRetainedDownloadTarget(currentAccount, messageObject.getFileName())
+                        || FileLoader.isRetainedDownloadTargetStopped(currentAccount, messageObject.getFileName()))) {
+                    FileLoader.selectDownloadTargetForUser(currentAccount, messageObject.getFileName());
                     messageObject.putInDownloadsStore = true;
-                    AccountInstance.getInstance(UserConfig.selectedAccount).getFileLoader().loadFile(document, messageObject, FileLoader.PRIORITY_LOW, 0);
+                    AccountInstance.getInstance(currentAccount).getFileLoader().loadFile(document, messageObject, FileLoader.PRIORITY_LOW, 0);
                     cell.updateFileExistIcon(true);
                     DownloadController.getInstance(currentAccount).updateFilesLoadingPriority();
                 } else {
-                    AccountInstance.getInstance(UserConfig.selectedAccount).getFileLoader().cancelLoadFile(document);
+                    AccountInstance.getInstance(currentAccount).getFileLoader().cancelLoadFile(document);
                     cell.updateFileExistIcon(true);
                 }
                 update(true);
@@ -211,7 +251,123 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
         addView(emptyView);
         recyclerListView.setEmptyView(emptyView);
 
+        completedButtonPositionX = Math.max(0, Math.min(1, TgUtilsKt.getSp().getFloat(COMPLETED_BUTTON_X, LocaleController.isRTL ? 0 : 1)));
+        completedButtonPositionY = Math.max(0, Math.min(1, TgUtilsKt.getSp().getFloat(COMPLETED_BUTTON_Y, 1)));
+        completedDownloadsButton = new FrameLayout(getContext()) {
+            private final int touchSlop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+            private float downX, downY, startX, startY;
+            private boolean dragging, cancelledGesture;
+
+            @Override
+            public boolean onTouchEvent(MotionEvent event) {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    downX = event.getRawX();
+                    downY = event.getRawY();
+                    startX = getX();
+                    startY = getY();
+                    dragging = cancelledGesture = false;
+                    setPressed(true);
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                    return true;
+                }
+                if (event.getPointerCount() > 1) {
+                    cancelledGesture = true;
+                    setPressed(false);
+                }
+                if (action == MotionEvent.ACTION_MOVE && !cancelledGesture) {
+                    float dx = event.getRawX() - downX;
+                    float dy = event.getRawY() - downY;
+                    if (!dragging && dx * dx + dy * dy > touchSlop * touchSlop) {
+                        dragging = true;
+                        setPressed(false);
+                    }
+                    if (dragging) moveCompletedButton(startX + dx, startY + dy);
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    setPressed(false);
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                    if (dragging) {
+                        TgUtilsKt.getSp().edit().putFloat(COMPLETED_BUTTON_X, completedButtonPositionX)
+                                .putFloat(COMPLETED_BUTTON_Y, completedButtonPositionY).apply();
+                    } else if (action == MotionEvent.ACTION_UP && !cancelledGesture) {
+                        performClick();
+                    }
+                    dragging = false;
+                }
+                return true;
+            }
+
+            @Override
+            public boolean performClick() {
+                return super.performClick();
+            }
+
+            @Override
+            public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(info);
+                info.setClassName("android.widget.Button");
+            }
+        };
+        completedDownloadsButton.setContentDescription(LocaleController.getString("RecentlyDownloaded", R.string.RecentlyDownloaded));
+        completedDownloadsButton.setFocusable(true);
+        completedDownloadsButton.setVisibility(View.GONE);
+        View dot = new View(getContext());
+        dot.setBackground(Theme.createSimpleSelectorCircleDrawable(AndroidUtilities.dp(24),
+                Theme.getColor(Theme.key_chats_actionBackground), Theme.getColor(Theme.key_chats_actionPressedBackground)));
+        dot.setDuplicateParentStateEnabled(true);
+        dot.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        dot.setElevation(AndroidUtilities.dp(2));
+        completedDownloadsButton.addView(dot, LayoutHelper.createFrame(24, 24, Gravity.CENTER));
+        completedDownloadsButton.setOnClickListener(view -> toggleDownloadSection());
+        addView(completedDownloadsButton, LayoutHelper.createFrame(48, 48, Gravity.TOP | Gravity.LEFT));
+
         FileLoader.getInstance(currentAccount).getCurrentLoadingFiles(currentLoadingFiles);
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        if (completedDownloadsButton == null || completedDownloadsButton.getVisibility() == View.GONE) return;
+        float availableX = Math.max(0, getWidth() - getPaddingLeft() - getPaddingRight() - completedDownloadsButton.getWidth());
+        float availableY = Math.max(0, getHeight() - getPaddingTop() - getPaddingBottom() - completedDownloadsButton.getHeight());
+        float insetX = Math.min(AndroidUtilities.dp(16), availableX / 2);
+        float insetY = Math.min(AndroidUtilities.dp(16), availableY / 2);
+        completedButtonMinX = getPaddingLeft() + insetX;
+        completedButtonMaxX = getPaddingLeft() + availableX - insetX;
+        completedButtonMinY = getPaddingTop() + insetY;
+        completedButtonMaxY = getPaddingTop() + availableY - insetY;
+        completedDownloadsButton.setX(completedButtonMinX + completedButtonPositionX * (completedButtonMaxX - completedButtonMinX));
+        completedDownloadsButton.setY(completedButtonMinY + completedButtonPositionY * (completedButtonMaxY - completedButtonMinY));
+    }
+
+    private void moveCompletedButton(float x, float y) {
+        x = Math.max(completedButtonMinX, Math.min(completedButtonMaxX, x));
+        y = Math.max(completedButtonMinY, Math.min(completedButtonMaxY, y));
+        if (completedButtonMaxX > completedButtonMinX) completedButtonPositionX = (x - completedButtonMinX) / (completedButtonMaxX - completedButtonMinX);
+        if (completedButtonMaxY > completedButtonMinY) completedButtonPositionY = (y - completedButtonMinY) / (completedButtonMaxY - completedButtonMinY);
+        completedDownloadsButton.setX(x);
+        completedDownloadsButton.setY(y);
+    }
+
+    private void toggleDownloadSection() {
+        int target = jumpToDownloading ? downloadingFilesHeader : recentFilesHeader;
+        if (target < 0) target = jumpToDownloading ? recentFilesHeader : downloadingFilesHeader;
+        if (target < 0 || target >= adapter.getItemCount()) return;
+        RecyclerView.LayoutManager layoutManager = recyclerListView.getLayoutManager();
+        if (layoutManager instanceof LinearLayoutManager) {
+            recyclerListView.stopScroll();
+            ((LinearLayoutManager) layoutManager).scrollToPositionWithOffset(target, 0);
+            jumpToDownloading = target == recentFilesHeader && downloadingFilesHeader >= 0;
+            updateDownloadSectionButton();
+        }
+    }
+
+    private void updateDownloadSectionButton() {
+        if (downloadingFilesHeader < 0 || recentFilesHeader < 0) jumpToDownloading = false;
+        completedDownloadsButton.setContentDescription(jumpToDownloading
+                ? LocaleController.getString("Downloading", R.string.Downloading)
+                : LocaleController.getString("RecentlyDownloaded", R.string.RecentlyDownloaded));
+        completedDownloadsButton.setVisibility(recentFilesHeader >= 0 ? View.VISIBLE : View.GONE);
     }
 
     private void checkFilesExist() {
@@ -433,6 +589,43 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
         }
     }
 
+    private void refreshVisibleDownloadCovers() {
+        android.graphics.Rect visibleRect = new android.graphics.Rect();
+        for (int i = 0; i < recyclerListView.getChildCount(); i++) {
+            View child = recyclerListView.getChildAt(i);
+            if (child instanceof Cell) {
+                boolean visible = recyclerListView.isShown() && child.getLocalVisibleRect(visibleRect);
+                ((Cell) child).sharedDocumentCell.setDownloadCoverVisible(visible);
+            }
+        }
+    }
+
+    private int compareCurrentDownloads(MessageObject first, int firstPriority, MessageObject second, int secondPriority) {
+        int stateOrder = Integer.compare(firstPriority, secondPriority);
+        if (stateOrder != 0) return stateOrder;
+        return Long.compare(second.downloadListDate, first.downloadListDate);
+    }
+
+    private void sortCurrentDownloads() {
+        FileLoader loader = FileLoader.getInstance(currentAccount);
+        HashMap<MessageObject, Integer> priorities = new HashMap<>();
+        for (MessageObject object : currentLoadingFiles) priorities.put(object, loader.getDownloadListPriority(object.getFileName()));
+        Collections.sort(currentLoadingFiles, (first, second) -> compareCurrentDownloads(first, priorities.get(first), second, priorities.get(second)));
+    }
+
+    private boolean needsDownloadOrderUpdate() {
+        FileLoader loader = FileLoader.getInstance(currentAccount);
+        MessageObject previous = null;
+        int previousPriority = -1;
+        for (MessageObject object : currentLoadingFiles) {
+            int priority = loader.getDownloadListPriority(object.getFileName());
+            if (previous != null && compareCurrentDownloads(previous, previousPriority, object, priority) > 0) return true;
+            previous = object;
+            previousPriority = priority;
+        }
+        return false;
+    }
+
     private void updateRows(ArrayList<MessageObject> currentLoadingFilesTmp, ArrayList<MessageObject> recentLoadingFilesTmp) {
         currentLoadingFiles.clear();
         for (MessageObject object : currentLoadingFilesTmp) {
@@ -440,12 +633,17 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
                 currentLoadingFiles.add(object);
             }
         }
+        if (uiCallback == null || !uiCallback.actionModeShowing()) sortCurrentDownloads();
 
         recentLoadingFiles.clear();
         for (MessageObject object : recentLoadingFilesTmp) {
             if (!object.isRoundVideo() && !object.isVoice()) {
                 recentLoadingFiles.add(object);
             }
+        }
+
+        if (uiCallback == null || !uiCallback.actionModeShowing()) {
+            Collections.sort(recentLoadingFiles, (first, second) -> Long.compare(second.downloadListDate, first.downloadListDate));
         }
 
         rowCount = 0;
@@ -477,6 +675,7 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
             recentFilesEndRow = rowCount;
 
         }
+        updateDownloadSectionButton();
     }
 
     public void search(String query) {
@@ -522,12 +721,13 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
                         graySectionCell.setText(header, hasCurrentDownload ? LocaleController.getString("PauseAll", R.string.PauseAll) : LocaleController.getString("ResumeAll", R.string.ResumeAll), new OnClickListener() {
                             @Override
                             public void onClick(View view) {
+                                if (!hasCurrentDownload) FileLoader.clearRetainedDownloadTargetForUser();
                                 for (int i = 0; i < currentLoadingFiles.size(); i++) {
                                     MessageObject messageObject = currentLoadingFiles.get(i);
                                     if (hasCurrentDownload) {
-                                        AccountInstance.getInstance(UserConfig.selectedAccount).getFileLoader().cancelLoadFile(messageObject.getDocument());
+                                        AccountInstance.getInstance(currentAccount).getFileLoader().cancelLoadFile(messageObject.getDocument());
                                     } else {
-                                        AccountInstance.getInstance(UserConfig.selectedAccount).getFileLoader().loadFile(messageObject.getDocument(), messageObject, FileLoader.PRIORITY_LOW, 0);
+                                        AccountInstance.getInstance(currentAccount).getFileLoader().loadFile(messageObject.getDocument(), messageObject, FileLoader.PRIORITY_LOW, 0);
                                         DownloadController.getInstance(currentAccount).updateFilesLoadingPriority();
                                     }
                                 }
@@ -609,11 +809,14 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
         }
         checkFilesExist();
         update(false);
+        removeCallbacks(refreshDownloadOrder);
+        postDelayed(refreshDownloadOrder, 1000);
     }
 
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
+        removeCallbacks(refreshDownloadOrder);
         NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.onDownloadingFilesChanged);
         NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.premiumFloodWaitReceived);
     }
@@ -638,6 +841,7 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
         public Cell(@NonNull Context context) {
             super(context);
             sharedDocumentCell = new SharedDocumentCell(context, SharedDocumentCell.VIEW_TYPE_GLOBAL_SEARCH);
+            sharedDocumentCell.setShowDownloadQueueState(true);
             sharedDocumentCell.rightDateTextView.setVisibility(View.GONE);
             addView(sharedDocumentCell);
         }

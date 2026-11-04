@@ -4503,9 +4503,10 @@ public class MessagesStorage extends BaseController {
                             state.bindInteger(15, 0);
                         }
                         state.bindLong(16, MessageObject.getChannelId(message));
+                        restoreDeletionInterceptedFlag(message);
                         NativeByteBuffer customParams = MessageCustomParamsHelper.writeLocalParams(message);
                         if (customParams != null) {
-                            state.bindByteBuffer(16, customParams);
+                            state.bindByteBuffer(17, customParams);
                         } else {
                             state.bindNull(17);
                         }
@@ -4987,6 +4988,124 @@ public class MessagesStorage extends BaseController {
                     state.step();
                 }
             }
+        }
+    }
+
+    private void restoreDeletionInterceptedFlag(TLRPC.Message message) throws SQLiteException {
+        if (message.deletionIntercepted) {
+            return;
+        }
+        String where = "mid = " + message.id + " AND uid = " + MessageObject.getDialogId(message) + " AND custom_params IS NOT NULL";
+        SQLiteCursor cursor = database.queryFinalized("SELECT custom_params FROM messages_v2 WHERE " + where +
+                " UNION ALL SELECT custom_params FROM messages_topics WHERE " + where);
+        try {
+            while (!message.deletionIntercepted && cursor.next()) {
+                NativeByteBuffer params = cursor.byteBufferValue(0);
+                try {
+                    TLRPC.Message localMessage = new TLRPC.TL_message();
+                    MessageCustomParamsHelper.readLocalParams(localMessage, params);
+                    message.deletionIntercepted |= localMessage.deletionIntercepted;
+                } finally {
+                    if (params != null) {
+                        params.reuse();
+                    }
+                }
+            }
+        } finally {
+            cursor.dispose();
+        }
+    }
+
+    public void markMessagesDeletionInterceptedUpTo(long dialogId, int maxId) {
+        storageQueue.postRunnable(() -> {
+            SQLiteCursor cursor = null;
+            try {
+                String where = "uid = " + dialogId + " AND mid > 0 AND mid <= " + maxId;
+                cursor = database.queryFinalized("SELECT mid FROM messages_v2 WHERE " + where +
+                        " UNION SELECT mid FROM messages_topics WHERE " + where);
+                ArrayList<Integer> ids = new ArrayList<>();
+                while (cursor.next()) {
+                    ids.add(cursor.intValue(0));
+                }
+                cursor.dispose();
+                cursor = null;
+                for (int start = 0; start < ids.size(); start += 500) {
+                    ArrayList<Integer> batch = new ArrayList<>(ids.subList(start, Math.min(start + 500, ids.size())));
+                    getMessagesController().interceptRemoteMessageDeletion(dialogId, batch, true);
+                }
+            } catch (Exception e) {
+                checkSQLException(e);
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+            }
+        });
+    }
+
+    public void markMessagesDeletionIntercepted(long dialogId, ArrayList<Integer> messageIds) {
+        final ArrayList<Integer> ids = new ArrayList<>(messageIds);
+        if (ids.isEmpty()) {
+            return;
+        }
+        Runnable mark = () -> {
+            SQLiteCursor cursor = null;
+            SQLitePreparedStatement state = null;
+            try {
+                database.beginTransaction();
+                String where = "mid IN (" + TextUtils.join(",", ids) + ") AND " +
+                        (dialogId == 0 ? "is_channel = 0" : "uid = " + dialogId);
+                for (String table : new String[]{"messages_v2", "messages_topics"}) {
+                    cursor = database.queryFinalized("SELECT uid, mid, custom_params FROM " + table + " WHERE " + where);
+                    state = database.executeFast("UPDATE " + table + " SET custom_params = ? WHERE uid = ? AND mid = ?");
+                    while (cursor.next()) {
+                        TLRPC.Message message = new TLRPC.TL_message();
+                        NativeByteBuffer oldParams = cursor.byteBufferValue(2);
+                        try {
+                            MessageCustomParamsHelper.readLocalParams(message, oldParams);
+                        } finally {
+                            if (oldParams != null) {
+                                oldParams.reuse();
+                            }
+                        }
+                        message.deletionIntercepted = true;
+                        NativeByteBuffer params = MessageCustomParamsHelper.writeLocalParams(message);
+                        if (params != null) {
+                            try {
+                                state.requery();
+                                state.bindByteBuffer(1, params);
+                                state.bindLong(2, cursor.longValue(0));
+                                state.bindInteger(3, cursor.intValue(1));
+                                state.step();
+                            } finally {
+                                params.reuse();
+                            }
+                        }
+                    }
+                    cursor.dispose();
+                    cursor = null;
+                    state.dispose();
+                    state = null;
+                }
+            } catch (Exception e) {
+                checkSQLException(e);
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+                if (state != null) {
+                    state.dispose();
+                }
+                if (database != null) {
+                    database.commitTransaction();
+                }
+            }
+        };
+        if (Thread.currentThread() == storageQueue) {
+            // Range/random-id resolution must finish marking before the next sync task.
+            mark.run();
+        } else {
+            storageQueue.postRunnable(mark);
         }
     }
 
@@ -10388,7 +10507,63 @@ public class MessagesStorage extends BaseController {
         });
     }
 
-    public void getDownloadQueue(int type) {
+    /** Clear queued files without cancelling the video currently owned by the player. */
+    public void clearDownloadQueueExceptPlayingVideo(String protectedFileName, Utilities.Callback<ArrayList<String>> onComplete) {
+        storageQueue.postRunnable(() -> {
+            ArrayList<String> cancelled = new ArrayList<>();
+            ArrayList<long[]> ids = new ArrayList<>();
+            ArrayList<String> names = new ArrayList<>();
+            SQLiteCursor cursor = null;
+            SQLitePreparedStatement statement = null;
+            try {
+                cursor = database.queryFinalized("SELECT uid, type, data FROM download_queue");
+                while (cursor.next()) {
+                    String fileName = null;
+                    NativeByteBuffer data = cursor.byteBufferValue(2);
+                    if (data != null) {
+                        try {
+                            TLRPC.MessageMedia media = TLRPC.MessageMedia.TLdeserialize(data, data.readInt32(false), false);
+                            if (media != null && media.document != null) {
+                                fileName = FileLoader.getAttachFileName(media.document);
+                            } else if (media != null && media.photo != null) {
+                                TLRPC.PhotoSize size = FileLoader.getClosestPhotoSizeWithSize(media.photo.sizes, AndroidUtilities.getPhotoSize());
+                                if (size != null) fileName = FileLoader.getAttachFileName(size);
+                            }
+                        } catch (Exception e) {
+                            FileLog.e(e);
+                        } finally {
+                            data.reuse();
+                        }
+                    }
+                    ids.add(new long[]{cursor.longValue(0), cursor.intValue(1)});
+                    names.add(fileName);
+                }
+                cursor.dispose();
+                cursor = null;
+                statement = database.executeFast("DELETE FROM download_queue WHERE uid = ? AND type = ?");
+                for (int i = 0; i < ids.size(); i++) {
+                    // Playback may switch while a large queue is being cleared.
+                    if (protectedFileName != null && protectedFileName.equals(names.get(i))
+                            || FileLoader.isCurrentVideoDownload(currentAccount, names.get(i))) continue;
+                    statement.requery();
+                    statement.bindLong(1, ids.get(i)[0]);
+                    statement.bindInteger(2, (int) ids.get(i)[1]);
+                    statement.step();
+                    if (names.get(i) != null) cancelled.add(names.get(i));
+                }
+            } catch (Exception e) {
+                checkSQLException(e);
+            } finally {
+                if (cursor != null) cursor.dispose();
+                if (statement != null) statement.dispose();
+                AndroidUtilities.runOnUIThread(() -> onComplete.run(cancelled));
+            }
+        });
+    }
+
+    public void getDownloadQueue(int type, int generation) {
+        // The caller may still be constructing DownloadController. Carry its
+        // request-time generation instead of looking the singleton up here.
         storageQueue.postRunnable(() -> {
             SQLiteCursor cursor = null;
             try {
@@ -10417,7 +10592,7 @@ public class MessagesStorage extends BaseController {
                 cursor.dispose();
                 cursor = null;
 
-                AndroidUtilities.runOnUIThread(() -> getDownloadController().processDownloadObjects(type, objects));
+                AndroidUtilities.runOnUIThread(() -> getDownloadController().processDownloadObjects(type, objects, generation));
             } catch (Exception e) {
                 checkSQLException(e);
             } finally {
@@ -10573,21 +10748,43 @@ public class MessagesStorage extends BaseController {
                 cursor.dispose();
                 cursor = null;
 
+                HashSet<Integer> retainedIds = new HashSet<>();
+                for (String table : new String[]{"messages_v2", "messages_topics"}) {
+                    cursor = database.queryFinalized("SELECT mid, custom_params FROM " + table + " WHERE uid = " + did + " AND custom_params IS NOT NULL");
+                    while (cursor.next()) {
+                        NativeByteBuffer params = cursor.byteBufferValue(1);
+                        try {
+                            TLRPC.Message localMessage = new TLRPC.TL_message();
+                            MessageCustomParamsHelper.readLocalParams(localMessage, params);
+                            if (localMessage.deletionIntercepted) {
+                                retainedIds.add(cursor.intValue(0));
+                            }
+                        } finally {
+                            if (params != null) {
+                                params.reuse();
+                            }
+                        }
+                    }
+                    cursor.dispose();
+                    cursor = null;
+                }
+                String retainedFilter = retainedIds.isEmpty() ? "" : " AND mid NOT IN (" + TextUtils.join(",", retainedIds) + ")";
+
                 database.executeFast("DELETE FROM chat_pinned_count WHERE uid = " + did).stepThis().dispose();
                 database.executeFast("DELETE FROM chat_pinned_v2 WHERE uid = " + did).stepThis().dispose();
-                database.executeFast("DELETE FROM messages_v2 WHERE uid = " + did).stepThis().dispose();
+                database.executeFast("DELETE FROM messages_v2 WHERE uid = " + did + retainedFilter).stepThis().dispose();
                 database.executeFast("DELETE FROM bot_keyboard WHERE uid = " + did).stepThis().dispose();
                 database.executeFast("DELETE FROM bot_keyboard_topics WHERE uid = " + did).stepThis().dispose();
                 database.executeFast("UPDATE media_counts_v2 SET old = 1 WHERE uid = " + did).stepThis().dispose();
-                database.executeFast("DELETE FROM media_v4 WHERE uid = " + did).stepThis().dispose();
+                database.executeFast("DELETE FROM media_v4 WHERE uid = " + did + retainedFilter).stepThis().dispose();
                 database.executeFast("DELETE FROM messages_holes WHERE uid = " + did).stepThis().dispose();
                 database.executeFast("DELETE FROM media_holes_v2 WHERE uid = " + did).stepThis().dispose();
 
                 database.executeFast("DELETE FROM topics WHERE did = " + did).stepThis().dispose();
-                database.executeFast("DELETE FROM media_topics WHERE uid = " + did).stepThis().dispose();
+                database.executeFast("DELETE FROM media_topics WHERE uid = " + did + retainedFilter).stepThis().dispose();
                 database.executeFast("DELETE FROM media_holes_topics WHERE uid = " + did).stepThis().dispose();
                 database.executeFast("UPDATE media_counts_topics SET old = 1 WHERE uid = " + did).stepThis().dispose();
-                database.executeFast("DELETE FROM messages_topics WHERE uid = " + did).stepThis().dispose();
+                database.executeFast("DELETE FROM messages_topics WHERE uid = " + did + retainedFilter).stepThis().dispose();
                 database.executeFast("DELETE FROM messages_holes_topics WHERE uid = " + did).stepThis().dispose();
 
                 getMediaDataController().clearBotKeyboard(did);
@@ -10604,6 +10801,11 @@ public class MessagesStorage extends BaseController {
                 dialog.pinnedNum = pinned;
                 dialogs.dialogs.add(dialog);
                 putDialogsInternal(dialogs, 0);
+
+                for (int retainedId : retainedIds) {
+                    closeHolesInTable("messages_holes", did, retainedId, retainedId, 0);
+                    closeHolesInMedia(did, retainedId, retainedId, -1, 0);
+                }
 
                 updateDialogsWithDeletedMessages(-channelId, channelId, new ArrayList<>(), null, false);
                 AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.removeAllMessagesFromDialog, did, true, difference));
@@ -11752,6 +11954,7 @@ public class MessagesStorage extends BaseController {
                             statement.bindInteger(pointer++, 0);
                         }
                         statement.bindLong(pointer++, MessageObject.getChannelId(message));
+                        restoreDeletionInterceptedFlag(message);
                         NativeByteBuffer customParams = MessageCustomParamsHelper.writeLocalParams(message);
                         if (customParams != null) {
                             statement.bindByteBuffer(pointer++, customParams);
@@ -12951,7 +13154,7 @@ public class MessagesStorage extends BaseController {
         }
     }
 
-    public void markMessagesAsDeletedByRandoms(ArrayList<Long> messages) {
+    public void markMessagesDeletionInterceptedByRandoms(ArrayList<Long> messages) {
         if (messages.isEmpty()) {
             return;
         }
@@ -12976,10 +13179,7 @@ public class MessagesStorage extends BaseController {
                     for (int a = 0, N = dialogs.size(); a < N; a++) {
                         long dialogId = dialogs.keyAt(a);
                         ArrayList<Integer> mids = dialogs.valueAt(a);
-                        AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.messagesDeleted, mids, 0L, false));
-                        updateDialogsWithReadMessagesInternal(mids, null, null, null, null);
-                        markMessagesAsDeletedInternal(dialogId, mids, true, 0, 0);
-                        updateDialogsWithDeletedMessagesInternal(dialogId, 0, mids, null);
+                        getMessagesController().interceptRemoteMessageDeletion(dialogId, mids, false);
                     }
                 }
             } catch (Exception e) {
@@ -14935,6 +15135,7 @@ public class MessagesStorage extends BaseController {
                                 currentState.bindInteger(pointer++, 0);
                             }
                             currentState.bindLong(pointer++, MessageObject.getChannelId(message));
+                            restoreDeletionInterceptedFlag(message);
                             NativeByteBuffer customParams = MessageCustomParamsHelper.writeLocalParams(message);
                             if (customParams == null) {
                                 currentState.bindNull(pointer++);
@@ -15750,7 +15951,7 @@ public class MessagesStorage extends BaseController {
             }
 
             if (!dialogs.dialogs.isEmpty()) {
-                state_messages = database.executeFast("REPLACE INTO messages_v2 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)");
+                state_messages = database.executeFast("REPLACE INTO messages_v2 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)");
                 state_dialogs = database.executeFast("REPLACE INTO dialogs VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
                 state_media = database.executeFast("REPLACE INTO media_v4 VALUES(?, ?, ?, ?, ?)");
                 state_settings = database.executeFast("REPLACE INTO dialog_settings VALUES(?, ?)");
@@ -15845,17 +16046,27 @@ public class MessagesStorage extends BaseController {
                             state_messages.bindInteger(14, 0);
                         }
                         state_messages.bindLong(15, MessageObject.getChannelId(message));
-                        if ((message.flags & 131072) != 0) {
-                            state_messages.bindLong(16, message.grouped_id);
+                        restoreDeletionInterceptedFlag(message);
+                        NativeByteBuffer customParams = MessageCustomParamsHelper.writeLocalParams(message);
+                        if (customParams != null) {
+                            state_messages.bindByteBuffer(16, customParams);
                         } else {
                             state_messages.bindNull(16);
                         }
-                        if (message.reply_to != null) {
-                            state_messages.bindInteger(17, message.reply_to.story_id);
+                        if ((message.flags & 131072) != 0) {
+                            state_messages.bindLong(17, message.grouped_id);
                         } else {
-                            state_messages.bindInteger(17, 0);
+                            state_messages.bindNull(17);
+                        }
+                        if (message.reply_to != null) {
+                            state_messages.bindInteger(18, message.reply_to.story_id);
+                        } else {
+                            state_messages.bindInteger(18, 0);
                         }
                         state_messages.step();
+                        if (customParams != null) {
+                            customParams.reuse();
+                        }
 
                         if (MediaDataController.canAddMessageToMedia(message)) {
                             state_media.requery();
@@ -16054,7 +16265,11 @@ public class MessagesStorage extends BaseController {
             SQLitePreparedStatement state = null;
             try {
                 database.beginTransaction();
-                state = database.executeFast("UPDATE dialogs SET folder_id = ?, pinned = ? WHERE did = ?");
+                // Replayed server updates for the same folder must not erase a newer confirmed pin.
+                // Explicit local moves retain their existing reset behavior.
+                state = database.executeFast(peers != null
+                        ? "UPDATE dialogs SET pinned = CASE WHEN folder_id = ? THEN pinned ELSE 0 END, folder_id = ? WHERE did = ?"
+                        : "UPDATE dialogs SET folder_id = ?, pinned = ? WHERE did = ?");
                 boolean hasFolderId1 = false;
                 if (peers != null) {
                     for (int a = 0, N = peers.size(); a < N; a++) {
@@ -16065,7 +16280,7 @@ public class MessagesStorage extends BaseController {
                         if (folderPeer.folder_id == 1) {
                             hasFolderId1 = true;
                         }
-                        state.bindInteger(2, 0);
+                        state.bindInteger(2, folderPeer.folder_id);
                         state.bindLong(3, did);
                         state.step();
                         unknownDialogsIds.remove(did);
