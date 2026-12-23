@@ -125,7 +125,7 @@ void Connection::onReceivedData(NativeByteBuffer *buffer) {
     NativeByteBuffer *reuseLater = nullptr;
     while (buffer->hasRemaining()) {
         if (!hasSomeDataSinceLastConnect) {
-            currentDatacenter->storeCurrentAddressAndPortNum();
+            if (!videoSession) currentDatacenter->storeCurrentAddressAndPortNum();
             isTryingNextPort = false;
             if (connectionType == ConnectionTypeProxy) {
                 setTimeout(5);
@@ -138,7 +138,7 @@ void Connection::onReceivedData(NativeByteBuffer *buffer) {
                     setTimeout(25);
                 }
             } else if (connectionType == ConnectionTypeDownload) {
-                setTimeout(25);
+                setTimeout(videoSession ? 6 : 25);
             } else {
                 setTimeout(currentTimeout);
             }
@@ -279,8 +279,6 @@ void Connection::connect() {
     if (connectionState == TcpConnectionStageConnected || connectionState == TcpConnectionStageConnecting) {
         return;
     }
-    connectionInProcess = true;
-    connectionState = TcpConnectionStageConnecting;
     isMediaConnection = false;
     uint8_t strategy = ConnectionsManager::getInstance(currentDatacenter->instanceNum).getIpStratagy();
     uint32_t ipv6;
@@ -346,7 +344,12 @@ void Connection::connect() {
     } else {
         hostPort = (uint16_t) currentDatacenter->getCurrentPort(currentAddressFlags);
     }
+    openSelectedAddress(ipv6 != 0);
+}
 
+void Connection::openSelectedAddress(bool ipv6, int connectedFd) {
+    connectionInProcess = true;
+    connectionState = TcpConnectionStageConnecting;
     reconnectTimer->stop();
 
     if (LOGS_ENABLED) DEBUG_D("connection(%p, account%u, dc%u, type %d) connecting (%s:%hu)", this, currentDatacenter->instanceNum, currentDatacenter->getDatacenterId(), connectionType, hostAddress.c_str(), hostPort);
@@ -358,8 +361,8 @@ void Connection::connect() {
     lastPacketLength = 0;
     wasConnected = false;
     hasSomeDataSinceLastConnect = false;
-    openConnection(hostAddress, hostPort, secret, ipv6 != 0, ConnectionsManager::getInstance(currentDatacenter->instanceNum).currentNetworkType);
-    if (connectionType == ConnectionTypeProxy) {
+    openConnection(hostAddress, hostPort, secret, ipv6, ConnectionsManager::getInstance(currentDatacenter->instanceNum).currentNetworkType, connectedFd);
+    if (videoSession || connectionType == ConnectionTypeProxy) {
         setTimeout(5);
     } else if (connectionType == ConnectionTypePush) {
         if (isTryingNextPort) {
@@ -387,7 +390,7 @@ void Connection::reconnect() {
     if (connectionType == ConnectionTypeProxy) {
         suspendConnection(false);
     } else {
-        forceNextPort = true;
+        forceNextPort = !videoSession;
         suspendConnection(true);
         connect();
     }
@@ -649,6 +652,7 @@ inline void Connection::encryptKeyWithSecret(uint8_t *bytes, uint8_t secretType)
 }
 
 void Connection::onDisconnectedInternal(int32_t reason, int32_t error) {
+    const bool wasDirect = videoSession != 0;
     reconnectTimer->stop();
     if (LOGS_ENABLED) DEBUG_D("connection(%p, account%u, dc%u, type %d) disconnected with reason %d", this, currentDatacenter->instanceNum, currentDatacenter->getDatacenterId(), connectionType, reason);
     bool switchToNextPort = reason == 2 && wasConnected && (!hasSomeDataSinceLastConnect || currentDatacenter->isCustomPort(currentAddressFlags)) || forceNextPort;
@@ -682,7 +686,7 @@ void Connection::onDisconnectedInternal(int32_t reason, int32_t error) {
                 willRetryConnectCount = 1;
             }
         }
-        if (ConnectionsManager::getInstance(currentDatacenter->instanceNum).isNetworkAvailable() && connectionType != ConnectionTypeProxy) {
+        if (!wasDirect && ConnectionsManager::getInstance(currentDatacenter->instanceNum).isNetworkAvailable() && connectionType != ConnectionTypeProxy) {
             isTryingNextPort = true;
             if (failedConnectionCount > willRetryConnectCount || switchToNextPort) {
                 currentDatacenter->nextAddressOrPort(currentAddressFlags);

@@ -428,7 +428,7 @@ ConnectionSocket::~ConnectionSocket() {
     }
 }
 
-void ConnectionSocket::openConnection(std::string address, uint16_t port, std::string secret, bool ipv6, int32_t networkType) {
+void ConnectionSocket::openConnection(std::string address, uint16_t port, std::string secret, bool ipv6, int32_t networkType, int connectedFd) {
     currentNetworkType = networkType;
     isIpv6 = ipv6;
     currentAddress = address;
@@ -451,6 +451,11 @@ void ConnectionSocket::openConnection(std::string address, uint16_t port, std::s
     }
 
     if (!proxyAddress->empty()) {
+        if (connectedFd >= 0) {
+            close(connectedFd);
+            closeSocket(1, -1);
+            return;
+        }
         if (LOGS_ENABLED) DEBUG_D("connection(%p) connecting via proxy %s:%d secret[%d]", this, proxyAddress->c_str(), proxyPort, (int) proxySecret->size());
         if ((socketFd = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
             if (LOGS_ENABLED) DEBUG_E("connection(%p) can't create proxy socket", this);
@@ -523,7 +528,8 @@ void ConnectionSocket::openConnection(std::string address, uint16_t port, std::s
         }
     } else {
         proxyAuthState = 0;
-        if ((socketFd = socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0)) < 0) {
+        socketFd = connectedFd >= 0 ? connectedFd : socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+        if (socketFd < 0) {
             if (LOGS_ENABLED) DEBUG_E("connection(%p) can't create socket", this);
             closeSocket(1, -1);
             return;
@@ -565,10 +571,10 @@ void ConnectionSocket::openConnection(std::string address, uint16_t port, std::s
         }
     }
 
-    openConnectionInternal(ipv6);
+    openConnectionInternal(ipv6, connectedFd >= 0);
 }
 
-void ConnectionSocket::openConnectionInternal(bool ipv6) {
+void ConnectionSocket::openConnectionInternal(bool ipv6, bool alreadyConnected) {
     int epolFd = ConnectionsManager::getInstance(instanceNum).epolFd;
     int yes = 1;
     if (setsockopt(socketFd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(int))) {
@@ -590,7 +596,7 @@ void ConnectionSocket::openConnectionInternal(bool ipv6) {
         return;
     }
 
-    if (connect(socketFd, (ipv6 ? (sockaddr *) &socketAddress6 : (sockaddr *) &socketAddress), (socklen_t) (ipv6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in))) == -1 && errno != EINPROGRESS) {
+    if (!alreadyConnected && connect(socketFd, (ipv6 ? (sockaddr *) &socketAddress6 : (sockaddr *) &socketAddress), (socklen_t) (ipv6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in))) == -1 && errno != EINPROGRESS) {
         closeSocket(1, -1);
     } else {
         eventMask.events = EPOLLOUT | EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLET;

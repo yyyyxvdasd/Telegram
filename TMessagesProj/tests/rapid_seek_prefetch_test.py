@@ -18,7 +18,34 @@ public class RapidSeekPolicyRegression {
     static void check(boolean ok,String message){if(!ok)throw new AssertionError(message);}
     public static void main(String[] args){
         RapidSeekPrefetch policy=new RapidSeekPrefetch();
-        check(policy.getByteBudget(0)==Long.MAX_VALUE,"opening a video keeps the configured throughput window");
+        check(policy.getPipelineBytes()==2097152,"opening a cached video must not immediately queue 12 MiB");
+        policy.onPayload(0,524288);
+        policy.onPayload(1000,2097152);
+        check(policy.getPipelineBytes()==4194304,"moderate delivery can feed eight 512 KiB requests");
+        policy.onPayload(2000,12582912);
+        check(policy.getPipelineBytes()==8388608,"a burst can at most double the window");
+        policy.onPayload(3000,12582912);
+        check(policy.getPipelineBytes()==15728640,"sustained fast delivery can grow beyond the startup window");
+        policy.onPayload(4000,524288);
+        check(policy.getPipelineBytes()==2097152,"slow delivery reduces future speculation");
+        policy.onPayload(5000,8388608);
+        policy.onSeek(5100);
+        check(policy.getPipelineBytes()==2097152,"a new seek starts with a small pipeline");
+        policy.reset();
+        policy.onPayload(0,524288);
+        policy.onPayload(400,1048576);
+        check(policy.getPipelineBytes()==4194304,"fast responses open the first window early");
+        policy.onPayload(1000,1048576);
+        policy.onPayload(2000,2097152);
+        check(policy.getPipelineBytes()==4194304,"steady delivery before probe");
+        policy.onPayload(3000,2097152);
+        check(policy.getPipelineBytes()==8388608,"try more parallelism after uninterrupted playback");
+        policy.onPayload(4000,2097152);
+        check(policy.getPipelineBytes()==4194304,"an unsuccessful probe shrinks back");
+        policy.onPayload(5000,2097152);
+        check(policy.getPipelineBytes()==4194304,"do not probe continuously on a slow link");
+        policy.reset();
+        check(policy.getByteBudget(0)==Long.MAX_VALUE,"opening a video has no rapid-seek restriction");
         policy.onSeek(0);
         check(policy.getByteBudget(0)==Long.MAX_VALUE,"an isolated first seek must not slow down");
         policy.onSeek(2500);
@@ -41,13 +68,36 @@ public class RapidSeekPolicyRegression {
 def operation_fixture():
     ns=runpy.run_path(str(ROOT/'tests/cached_playback_continuation_test.py'))
     source=ns['fixture']().split('public class CachedPlaybackContinuationRegression {')[0]
-    source+=(ROOT/'src/main/java/org/telegram/custom/download/DownloadProfile.java').read_text(encoding='utf-8').replace('package org.telegram.custom.download;', '').replace('public enum DownloadProfile','enum DownloadProfile',1)
     return source+r'''
 public class RapidSeekOperationRegression {
     static void check(boolean ok,String message){if(!ok)throw new AssertionError(message);}
     static void time(long value){android.os.SystemClock.now=value;}
     static void seek(FileLoadOperation op){op.onPlaybackSeek().run();Utilities.stageQueue.drain();}
+    static void trial(VideoConnectionTuner tuner,long start,long rate){
+        check(!tuner.onPayload(start+2000,start-1,64L*1048576),"ignore earlier queued replies");
+        check(!tuner.onPayload(start+2100,start+1,524288),"allow the new connection pool to warm up");
+        for(int i=1;i<=5;i++){
+            boolean complete=tuner.onPayload(start+2100+i*1000,start+2000+i*1000,rate);
+            check(complete==(i==5),"complete only after five seconds");
+        }
+        check(tuner.lastRate()==rate,"only count committed bytes from the new pool");
+    }
     public static void main(String[] args){
+        for(int fastest:new int[]{2,4,8}){
+            VideoConnectionTuner tuner=new VideoConnectionTuner();
+            check(tuner.connections()==2&&tuner.minimumWindow()==0,"open with two sockets and a bounded window");
+            tuner.onPayload(100,10,1048576);
+            check(tuner.minimumWindow()==8388608,"allow a sustained 16 by 512 KiB window");
+            long start=100;
+            for(int count:new int[]{2,4,8}){
+                check(tuner.connections()==count,"advance without cancelling existing work");
+                trial(tuner,start,(count==fastest?9L:2L)*1048576);
+                start+=7100;
+            }
+            check(tuner.finished()&&tuner.connections()==fastest,"retain the measured winner");
+            tuner.interrupt();
+            check(tuner.minimumWindow()==0&&tuner.connections()==fastest,"seek resets speculation but keeps the winner");
+        }
         FileLoadOperation op=new FileLoadOperation();FileStreamLoadOperation stream=new FileStreamLoadOperation();
         op.currentDownloadChunkSize=524288;op.currentMaxDownloadRequests=16;op.stream=stream;
         time(0);seek(op);check(op.limit()==16,"first seek keeps full speed");
@@ -79,7 +129,12 @@ public class RapidSeekOperationRegression {
         time(3000);Utilities.stageQueue.runDue();check(op.budget()==2097152,"old timeout cannot restore the window early");
         time(3199);check(op.budget()==2097152,"quiet time has not completed yet");
         before=op.dispatches;time(3200);Utilities.stageQueue.runDue();
-        check(op.budget()==Long.MAX_VALUE&&op.dispatches==before+1,"restore must refill immediately without waiting for another read/payload");
+        check(op.budget()==2097152&&op.dispatches==before+1,"quiet timer refills immediately using the measured pipeline");
+        op.seekPrefetch.onPayload(3200,524288);op.seekPrefetch.onPayload(4200,4194304);
+        check(op.budget()==4194304,"normal playback grows its pipeline after useful responses");
+        op.downloadProfileOverride=new Object();
+        check(op.budget()==Long.MAX_VALUE,"automatic profile measurements keep their configured window");
+        op.downloadProfileOverride=null;
         time(7500);seek(op);check(op.limit()==16,"a seek after a quiet gap is isolated again");
         time(8000);seek(op);check(op.budget()==2097152,"the next rapid seek reactivates the budget");
         op.releasePlaybackSeekBarrier();before=op.dispatches;

@@ -27,7 +27,7 @@ public:
 
     void writeBuffer(uint8_t *data, uint32_t size);
     void writeBuffer(NativeByteBuffer *buffer);
-    void openConnection(std::string address, uint16_t port, std::string secret, bool ipv6, int32_t networkType);
+    void openConnection(std::string address, uint16_t port, std::string secret, bool ipv6, int32_t networkType, int connectedFd = -1);
     void setTimeout(time_t timeout);
     time_t getTimeout();
     bool isDisconnected();
@@ -84,7 +84,7 @@ private:
 
     int32_t checkSocketError(int32_t *error);
     void closeSocket(int32_t reason, int32_t error);
-    void openConnectionInternal(bool ipv6);
+    void openConnectionInternal(bool ipv6, bool alreadyConnected = false);
     void adjustWriteOp();
 
     friend class EventObject;

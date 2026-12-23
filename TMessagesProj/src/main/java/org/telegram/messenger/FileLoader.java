@@ -10,6 +10,7 @@ package org.telegram.messenger;
 
 import org.telegram.custom.download.DownloadBenchmark;
 import org.telegram.custom.download.DownloadTrafficAudit;
+import org.telegram.custom.download.GoujiVideoRoute;
 
 import android.text.TextUtils;
 import android.util.SparseArray;
@@ -47,6 +48,7 @@ public class FileLoader extends BaseController {
         final int account;
         final String fileName;
         volatile boolean buffering = true;
+        volatile boolean refillOnReady = true;
         volatile long initialPositionMs;
 
         VideoPlaybackDownload(Object owner, int account, String fileName) {
@@ -144,6 +146,7 @@ public class FileLoader extends BaseController {
     public static synchronized void setVideoPlaybackDownload(Object owner, int account, String fileName) {
         releasePlaybackSeekBarrier(videoPlaybackDownload);
         videoPlaybackDownload = new VideoPlaybackDownload(owner, account, fileName);
+        GoujiVideoRoute.playbackChanged(account, fileName);
         retainedDownloadTarget = new RetainedDownloadTarget(account, fileName);
         DownloadTrafficAudit.onPlaybackChanged(account, fileName, true);
         DownloadBenchmark.onPlaybackStarted(owner, account, fileName);
@@ -156,6 +159,7 @@ public class FileLoader extends BaseController {
         if (playback != null && playback.owner == owner) {
             releasePlaybackSeekBarrier(playback);
             videoPlaybackDownload = null;
+            GoujiVideoRoute.playbackChanged(-1, null);
             DownloadTrafficAudit.event("retained_video_after_playback", playback.account, playback.fileName, "otherTasks=paused");
             DownloadTrafficAudit.onPlaybackChanged(playback.account, playback.fileName, false);
             DownloadBenchmark.onPlaybackStopped(owner);
@@ -177,7 +181,10 @@ public class FileLoader extends BaseController {
 
     public static void setVideoPlaybackBuffering(Object owner, boolean buffering) {
         VideoPlaybackDownload playback = videoPlaybackDownload;
-        if (playback != null && playback.owner == owner) playback.buffering = buffering;
+        if (playback != null && playback.owner == owner) {
+            playback.buffering = buffering;
+            if (buffering) playback.refillOnReady = true;
+        }
     }
 
     public static boolean isVideoPlaybackBuffering(int account, String fileName) {
@@ -208,6 +215,7 @@ public class FileLoader extends BaseController {
     }
 
     public static void onDownloadSettingsChanged() {
+        GoujiVideoRoute.playbackChanged(-1, null);
         DownloadBenchmark.onSettingsChanged();
         fileLoaderQueue.postRunnable(() -> {
             for (FileLoader loader : Instance) {
@@ -1139,8 +1147,14 @@ public class FileLoader extends BaseController {
         if (videoPlaybackDownload != playback || playback.initialPositionMs <= 0) return;
         playback.initialPositionMs = 0;
         DownloadTrafficAudit.event("video_initial_target", playback.account, playback.fileName, reason);
+        refillPlaybackWindow(playback);
+    }
+
+    private static void refillPlaybackWindow(VideoPlaybackDownload playback) {
         FileLoadOperation operation = playback.fileName == null ? null : getInstance(playback.account).loadOperationPaths.get(playback.fileName);
-        if (operation != null) Utilities.stageQueue.postRunnable(operation::continueDownloadAfterProfileChange);
+        if (operation != null) Utilities.stageQueue.postRunnable(() -> {
+            if (videoPlaybackDownload == playback) operation.continueDownloadAfterProfileChange();
+        });
     }
 
     public static void onVideoPlaybackStreamOpen(int account, String fileName, long mediaTimeUs, long byteOffset) {
@@ -1152,7 +1166,11 @@ public class FileLoader extends BaseController {
 
     public static void onVideoPlaybackReady(Object owner) {
         VideoPlaybackDownload playback = videoPlaybackDownload;
-        if (playback != null && playback.owner == owner) finishInitialPlaybackPosition(playback, "player_ready=true");
+        if (playback == null || playback.owner != owner) return;
+        boolean refill = playback.refillOnReady;
+        playback.refillOnReady = false;
+        if (playback.initialPositionMs > 0) finishInitialPlaybackPosition(playback, "player_ready=true");
+        else if (refill) refillPlaybackWindow(playback);
     }
 
     /** Called before ExoPlayer seeks; internal data-source reopen is not a seek. */

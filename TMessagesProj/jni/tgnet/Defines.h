@@ -65,7 +65,9 @@ typedef struct NetworkMessage {
     int32_t requestId;
 } NetworkMessage;
 
-enum ConnectionType {
+// JNI also encodes a socket index in bits 16..31. Keep those packed values
+// representable when they are stored in Request::connectionType.
+enum ConnectionType : uint32_t {
     ConnectionTypeGeneric = 1,
     ConnectionTypeDownload = 2,
     ConnectionTypeUpload = 4,

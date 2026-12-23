@@ -63,6 +63,18 @@ public class InitialProbeRegression {
         check(FileLoader.isVideoPlaybackInitialProbe(0,"video.mp4"),"unrelated player ready cannot release this owner's probe");
         FileLoader.onVideoPlaybackReady(owner);
         check(!FileLoader.isVideoPlaybackInitialProbe(0,"video.mp4"),"unseekable or fully cached playback cannot remain probe-limited after ready");
+        Utilities.stageQueue.drain();
+        check(operation.continued==2,"probe completion and ready must not schedule two refills");
+        FileLoader.onVideoPlaybackReady(owner);
+        Utilities.stageQueue.drain();check(operation.continued==2,"repeated ready events do not refill");
+        FileLoader.setVideoPlaybackBuffering(owner,true);
+        FileLoader.setVideoPlaybackBuffering(owner,false);
+        FileLoader.onVideoPlaybackReady(owner);
+        Utilities.stageQueue.drain();check(operation.continued==3,"ordinary rebuffer recovery must immediately refill");
+        FileLoader.setVideoPlaybackBuffering(owner,true);
+        FileLoader.onVideoPlaybackReady(owner);
+        FileLoader.install(new Object());
+        Utilities.stageQueue.drain();check(operation.continued==3,"replaced playback cannot refill its previous window");
         loadable.uri=new Uri("https");
         check(loadable.spec(0).customData==null,"other protocols preserve custom-data behavior");
         System.out.println("Initial probe handoff checks passed");
@@ -73,7 +85,7 @@ def fixture():
     loader=(ROOT/"src/main/java/org/telegram/messenger/FileLoader.java").read_text(encoding="utf-8")
     exo=(ROOT/"src/main/java/com/google/android/exoplayer2/source/ProgressiveMediaPeriod.java").read_text(encoding="utf-8")
     state=method(loader,"private static final class VideoPlaybackDownload")+"\n    private static volatile VideoPlaybackDownload videoPlaybackDownload;"
-    signatures=("public static void setVideoPlaybackInitialPosition(","public static boolean isVideoPlaybackInitialProbe(","private static void finishInitialPlaybackPosition(","public static void onVideoPlaybackStreamOpen(","public static void onVideoPlaybackReady(")
+    signatures=("private static void refillPlaybackWindow(","public static void setVideoPlaybackBuffering(","public static void setVideoPlaybackInitialPosition(","public static boolean isVideoPlaybackInitialProbe(","private static void finishInitialPlaybackPosition(","public static void onVideoPlaybackStreamOpen(","public static void onVideoPlaybackReady(")
     methods="\n".join(method(loader,s) for s in signatures)
     return FIXTURE.replace("%STATE%",state).replace("%METHODS%",methods).replace("%BUILD_SPEC%",method(exo,"private DataSpec buildDataSpec("))
 class InitialProbeTest(unittest.TestCase):

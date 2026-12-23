@@ -930,6 +930,8 @@ public class ConnectionsManager extends BaseController {
     public static native int native_isTestBackend(int currentAccount);
     public static native void native_pauseNetwork(int currentAccount);
     public static native void native_setIpStrategy(int currentAccount, byte value);
+    public static native void native_setVideoSocket(int currentAccount, int fd, int session);
+    public static native boolean native_isVideoSocketReady(int currentAccount, int session);
     public static native void native_updateDcSettings(int currentAccount);
     public static native void native_setNetworkAvailable(int currentAccount, boolean value, int networkType, boolean slow);
     public static native void native_resumeNetwork(int currentAccount, boolean partial);

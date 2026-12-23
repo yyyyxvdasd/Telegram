@@ -30,6 +30,25 @@ public enum DownloadProfile {
         return profiles[Math.max(0, Math.min(profiles.length - 1, id))];
     }
 
+    // Logical request slots and independent tgnet download connections are different limits.
+    public static final int MAX_VIDEO_CONNECTIONS = 8;
+
+    public static int videoConnections(int requests) {
+        return requests >= 24 ? MAX_VIDEO_CONNECTIONS : requests >= 16 ? 4 : 2;
+    }
+
+    /** Avoid starting an unaligned seek with a chain of 4, 8, 16 KiB requests.
+     * Only move back if the whole aligned chunk belongs to the same unrequested gap. */
+    public static long alignedReadStart(long offset, long start, long end, int preferred, long budget) {
+        int size = Math.min(preferred, 128 * 1024);
+        while (size > 4096) {
+            long aligned = offset / size * size;
+            if (aligned >= start && end - aligned >= size && budget >= size) return aligned;
+            size /= 2;
+        }
+        return offset;
+    }
+
     /** Keep requests aligned and inside a missing range after a profile change. */
     public static int requestChunkSize(long offset, int preferred, long available) {
         int size = preferred;

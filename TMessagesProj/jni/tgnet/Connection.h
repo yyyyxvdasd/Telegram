@@ -71,6 +71,8 @@ private:
     inline void encryptKeyWithSecret(uint8_t *array, uint8_t secretType);
     inline std::string *getCurrentSecret(uint8_t secretType);
     void onDisconnectedInternal(int32_t reason, int32_t error);
+    void openSelectedAddress(bool ipv6, int connectedFd = -1);
+    int32_t videoSession = 0;
 
     ProtocolType currentProtocolType = ProtocolTypeEE;
 

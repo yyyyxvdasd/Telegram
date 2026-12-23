@@ -25,6 +25,7 @@ def fixture():
         'private void schedulePlaybackPrefetchRestore()',
         'private void restorePlaybackPrefetch()',
         'public boolean isPlaybackPrefetchLimited()',
+        'private long getPlaybackPipelineBytes()',
         'private long getPlaybackPrefetchRemainingBytes()',
         'private void applyPlaybackSeek(',
         'private void reconcilePlaybackSeekRequests(',

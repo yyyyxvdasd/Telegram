@@ -7,6 +7,7 @@
  */
 
 #include <cassert>
+#include <arpa/inet.h>
 #include <cstdlib>
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -675,7 +676,10 @@ void ConnectionsManager::cleanUp(bool resetKeys, int32_t datacenterId) {
 }
 
 void ConnectionsManager::onConnectionClosed(Connection *connection, int reason) {
-    if (reason == 1) {
+    if (connection->videoSession) {
+        readyVideoSession.store(0);
+        connection->videoSession = 0;
+    } else if (reason == 1) {
         lastProtocolUsefullData = false;
     }
     Datacenter *datacenter = connection->getDatacenter();
@@ -777,6 +781,7 @@ void ConnectionsManager::onConnectionClosed(Connection *connection, int reason) 
 }
 
 void ConnectionsManager::onConnectionConnected(Connection *connection) {
+    if (connection->videoSession) readyVideoSession.store(connection->videoSession);
     Datacenter *datacenter = connection->getDatacenter();
     ConnectionType connectionType = connection->getConnectionType();
     if ((connectionType == ConnectionTypeGeneric || connectionType == ConnectionTypeGenericMedia) && datacenter->isHandshakingAny()) {
@@ -796,7 +801,9 @@ void ConnectionsManager::onConnectionConnected(Connection *connection) {
             if (networkPaused && lastPauseTime != 0) {
                 lastPauseTime = getCurrentTimeMonotonicMillis();
             }
-            processRequestQueue(connection->getConnectionType(), datacenter->getDatacenterId());
+            // A new download socket must not force retries on its healthy siblings.
+            processRequestQueue(connectionType, datacenter->getDatacenterId(),
+                                connectionType == ConnectionTypeDownload ? connection : nullptr);
         }
     }
 }
@@ -907,7 +914,7 @@ void ConnectionsManager::onConnectionDataReceived(Connection *connection, Native
                 connection->reconnect();
                 return;
             }
-            lastProtocolUsefullData = true;
+            if (!connection->videoSession) lastProtocolUsefullData = true;
             connection->setHasUsefullData();
             delete object;
         }
@@ -966,7 +973,7 @@ void ConnectionsManager::onConnectionDataReceived(Connection *connection, Native
         }
         if (!processedStatus) {
             if (object != nullptr) {
-                lastProtocolUsefullData = true;
+                if (!connection->videoSession) lastProtocolUsefullData = true;
                 connection->setHasUsefullData();
                 if (LOGS_ENABLED) DEBUG_D("connection(%p, account%u, dc%u, type %d) received object %s", connection, instanceNum, datacenter->getDatacenterId(), connection->getConnectionType(), typeid(*object).name());
                 processServerResponse(object, messageId, messageSeqNo, messageServerSalt, connection, 0, 0);
@@ -1095,6 +1102,11 @@ void ConnectionsManager::processServerResponse(TLObject *message, int64_t messag
 
             for (auto & runningRequest : runningRequests) {
                 Request *request = runningRequest.get();
+                // first_msg_id belongs to this session, not all downloads in the DC.
+                if (connection->getConnectionType() == ConnectionTypeDownload &&
+                    (static_cast<uint32_t>(request->connectionType) >> 16) != static_cast<uint8_t>(connection->getConnectionNum())) {
+                    continue;
+                }
                 Datacenter *requestDatacenter = getDatacenterWithId(request->datacenterId);
                 if (request->messageId < response->first_msg_id && request->connectionType & connection->getConnectionType() && requestDatacenter != nullptr && requestDatacenter->getDatacenterId() == datacenter->getDatacenterId()) {
                     if (LOGS_ENABLED) DEBUG_D("clear request %p - %s", request->rawRequest, typeid(*request->rawRequest).name());
@@ -2325,7 +2337,7 @@ inline void addMessageToDatacenter(uint32_t datacenterId, NetworkMessage *networ
 #define MAX_DOWNLOAD_REQUESTS 16 * 2
 #define MAX_UPLOAD_REQUESTS 10 * 3
 
-void ConnectionsManager::processRequestQueue(uint32_t connectionTypes, uint32_t dc) {
+void ConnectionsManager::processRequestQueue(uint32_t connectionTypes, uint32_t dc, Connection *connectedDownload) {
     genericMessagesToDatacenters.clear();
     genericMediaMessagesToDatacenters.clear();
     tempMessagesToDatacenters.clear();
@@ -2465,6 +2477,11 @@ void ConnectionsManager::processRequestQueue(uint32_t connectionTypes, uint32_t 
         uint32_t requestConnectionType = request->connectionType & 0x0000ffff;
 
         bool forceThisRequest = (connectionTypes & requestConnectionType) && requestDatacenter->getDatacenterId() == dc;
+        if (connectedDownload != nullptr) {
+            forceThisRequest = forceThisRequest && connection == connectedDownload &&
+                               request->connectionToken != connection->getConnectionToken() &&
+                               currentTime >= request->minStartTime;
+        }
 
         if (typeInfo == typeid(TL_get_future_salts)) {
             if (request->messageId != 0) {
@@ -2707,10 +2724,12 @@ void ConnectionsManager::processRequestQueue(uint32_t connectionTypes, uint32_t 
 
         Connection *connection = requestDatacenter->getConnectionByType(request->connectionType, true, canUseUnboundKey);
 
-        if (request->connectionType & ConnectionTypeGeneric && connection->getConnectionToken() == 0) {
+        // Keep cold downloads queued until onConnectionConnected. Otherwise they
+        // enter the socket buffer before connect and get sent again on connect.
+        if ((request->connectionType & (ConnectionTypeGeneric | ConnectionTypeDownload)) && connection->getConnectionToken() == 0) {
             iter++;
             if (LOGS_ENABLED)
-                DEBUG_D("skip queue, token = %d: generic && connectionToken == 0", request->requestToken);
+                DEBUG_D("skip queue, token = %d: waiting for connection", request->requestToken);
             continue;
         }
 
@@ -3751,6 +3770,72 @@ void ConnectionsManager::setNetworkAvailable(bool value, int32_t type, bool slow
         if (delegate != nullptr) {
             delegate->onConnectionStateChanged(connectionState, instanceNum);
         }
+    });
+}
+
+// Slot 8 is reserved for playback. On disconnect it reconnects normally, so
+// outstanding MTProto requests keep their original session and retry path.
+void ConnectionsManager::setVideoSocket(int fd, int32_t session) {
+    constexpr uint8_t slot = 8;
+    static_assert(slot < DOWNLOAD_CONNECTIONS_COUNT, "Missing video download slot");
+    const int owned = fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (fd >= 0 && owned < 0) return;
+    scheduleTask([this, owned, session] {
+        auto dc = getDatacenterWithId(1);
+        if (owned < 0) {
+            auto connection = dc ? dc->downloadConnection[slot] : nullptr;
+            if (connection && connection->videoSession == session) connection->suspendConnection(false);
+            return;
+        }
+        if (!dc || testBackend || !networkAvailable || !proxyAddress.empty() || dc->isCdnDatacenter ||
+                !dc->hasAuthKey(ConnectionTypeDownload, 0) || !session) {
+            close(owned);
+            return;
+        }
+        // Require the provider's pinned media endpoint in this account's DC
+        // configuration. The local side of the authenticated relay is loopback.
+        auto address = dc->getCurrentAddress(TcpAddressFlagIpv6 | TcpAddressFlagDownload);
+        const bool media = address != nullptr;
+        if (!media) address = dc->getCurrentAddress(TcpAddressFlagIpv6);
+        sockaddr_storage peer{};
+        in6_addr expected{}, pinned{};
+        int type = 0;
+        socklen_t peerSize = sizeof(peer), typeSize = sizeof(type);
+        if (!address || inet_pton(AF_INET6, address->address.c_str(), &expected) != 1 ||
+                inet_pton(AF_INET6, "2001:b28:f23d:f001::7", &pinned) != 1 ||
+                !IN6_ARE_ADDR_EQUAL(&expected, &pinned) ||
+                getsockopt(owned, SOL_SOCKET, SO_TYPE, &type, &typeSize) || type != SOCK_STREAM ||
+                getpeername(owned, reinterpret_cast<sockaddr *>(&peer), &peerSize)) {
+            close(owned);
+            return;
+        }
+        const auto *v4 = reinterpret_cast<const sockaddr_in *>(&peer);
+        const auto *v6 = reinterpret_cast<const sockaddr_in6 *>(&peer);
+        if (!(peer.ss_family == AF_INET && v4->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) &&
+                !(peer.ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr) &&
+                  memcmp(&v6->sin6_addr.s6_addr[12], "\x7f\x00\x00\x01", 4) == 0)) {
+            close(owned);
+            return;
+        }
+        // A previous player's pending retry must remain on its original path.
+        const auto usesSlot = [dc](const std::unique_ptr<Request> &req) {
+            return req->datacenterId == dc->getDatacenterId() &&
+                   req->connectionType == (ConnectionTypeDownload | (slot << 16));
+        };
+        if (std::any_of(runningRequests.begin(), runningRequests.end(), usesSlot) ||
+                std::any_of(requestsQueue.begin(), requestsQueue.end(), usesSlot)) {
+            close(owned);
+            return;
+        }
+        auto connection = dc->createDownloadConnection(slot);
+        connection->suspendConnection(false);
+        connection->videoSession = session;
+        connection->isMediaConnection = media;
+        connection->currentAddressFlags = media ? TcpAddressFlagDownload : 0;
+        connection->hostAddress = address->address;
+        connection->hostPort = 443;
+        connection->secret = address->secret;
+        connection->openSelectedAddress(true, owned);
     });
 }
 

@@ -345,6 +345,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
 
         private FrameLayout container;
         private FrameLayout titleLayout;
+        private ActionBarMenu topMenu;
+        private final Rect buttonBounds = new Rect();
         SimpleTextView[] titleTextView;
         AnimatedTextView subtitleTextView;
 
@@ -354,6 +356,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             container = new FrameLayout(context);
             container.setPadding(dp((AndroidUtilities.isTablet() ? 80 : 72) - 16), 0, 0, 0);
             addView(container, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT, Gravity.FILL));
+            TgUtilsKt.setCustomSwitch(container);
 
             titleLayout = new FrameLayout(context) {
                 @Override
@@ -377,8 +380,6 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 titleTextView[i].setDrawablePadding(dp(4));
                 titleTextView[i].setScrollNonFitText(true);
                 titleLayout.addView(titleTextView[i], LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.CENTER_VERTICAL));
-                //todo ysz自定义方法
-                TgUtilsKt.setCustomSwitch(titleTextView[i]);
             }
 
             subtitleTextView = new AnimatedTextView(context, true, false, false);
@@ -559,6 +560,52 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 titleTextView[0].setRightPadding((int) rightPadding);
                 subtitleTextView.setRightPadding(rightPadding);
             }
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent event) {
+            int action = event.getActionMasked();
+            if ((action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE
+                    || action == MotionEvent.ACTION_UP) && isOverTopButton(event)) {
+                if (action == MotionEvent.ACTION_DOWN) {
+                    // Let the action bar dispatch the press to its own button.
+                    return false;
+                }
+                MotionEvent cancel = MotionEvent.obtain(event);
+                cancel.setAction(MotionEvent.ACTION_CANCEL);
+                super.dispatchTouchEvent(cancel);
+                cancel.recycle();
+                return true;
+            }
+            return super.dispatchTouchEvent(event);
+        }
+
+        private boolean isOverTopButton(MotionEvent event) {
+            float x = event.getX() + getX();
+            float y = event.getY() + getY();
+            if (getParent() instanceof ActionBar && containsButton(((ActionBar) getParent()).getBackButton(), x, y)) {
+                return true;
+            }
+            if (!containsButton(topMenu, x, y)) {
+                return false;
+            }
+            float menuX = x - topMenu.getX() + topMenu.getScrollX();
+            float menuY = y - topMenu.getY() + topMenu.getScrollY();
+            for (int i = 0; i < topMenu.getChildCount(); i++) {
+                if (containsButton(topMenu.getChildAt(i), menuX, menuY)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean containsButton(View view, float x, float y) {
+            if (view == null || view.getVisibility() != View.VISIBLE) {
+                return false;
+            }
+            view.getHitRect(buttonBounds);
+            return x >= buttonBounds.left && x < buttonBounds.right
+                    && y >= buttonBounds.top && y < buttonBounds.bottom;
         }
 
         int lastHeight;
@@ -972,6 +1019,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private int[] videoPlayerTotalTime = new int[2];
     private SimpleTextView videoPlayerTime;
     private ImageView exitFullscreenButton;
+    private ActionBarMenuItem videoCustomMenuButton;
     private VideoPlayerSeekBar videoPlayerSeekbar;
     private View videoPlayerSeekbarView;
     private VideoSeekPreviewImage videoPreviewFrame;
@@ -1866,6 +1914,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private String currentFilterQuery;
     private boolean currentFiltered;
     private long mergeDialogId;
+    private int quickMediaMessageId;
+    private int quickMediaPosition;
+    private int quickMediaTotal;
     private int totalImagesCount;
     private int startOffset;
     private int totalImagesCountMerge;
@@ -2816,6 +2867,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 groupedPhotosHeight = 0;
             }
 
+            updateVideoCustomMenuVisibility(widthSize, heightSize);
             if (videoPlayerControlFrameLayout != null) {
                 videoPlayerControlFrameLayout.parentWidth = widthSize;
                 videoPlayerControlFrameLayout.parentHeight = heightSize;
@@ -5417,15 +5469,19 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         });
 
         menu = actionBar.createMenu();
+        actionBarContainer.topMenu = menu;
         menu.setOnLayoutListener(this::updateActionBarTitlePadding);
 
         masksItem = menu.addItem(gallery_menu_masks, R.drawable.msg_mask);
         masksItem.setContentDescription(LocaleController.getString("Masks", R.string.Masks));
+        videoCustomMenuButton = menu.addItemWithWidth(gallery_menu_custom, R.drawable.msg_mini_bomb, dp(48));
+        videoCustomMenuButton.setContentDescription("自定义菜单");
+        videoCustomMenuButton.setVisibility(View.GONE);
         pipItem = menu.addItem(gallery_menu_pip, R.drawable.ic_goinline);
         pipItem.setContentDescription(LocaleController.getString("AccDescrPipMode", R.string.AccDescrPipMode));
         editItem = menu.addItem(gallery_menu_paint, R.drawable.msg_header_draw);
         editItem.setContentDescription(LocaleController.getString("AccDescrPhotoEditor", R.string.AccDescrPhotoEditor));
-        sendItem = menu.addItem(gallery_menu_send, R.drawable.msg_header_share);
+        sendItem = menu.addItemWithWidth(gallery_menu_send, R.drawable.msg_header_share, dp(64));
         sendItem.setContentDescription(LocaleController.getString("Forward", R.string.Forward));
 
         menuItem = menu.addItem(0, menuItemIcon = new OptionsSpeedIconDrawable());
@@ -7242,9 +7298,23 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         alert.show();
     }
 
+    private void updateVideoCustomMenuVisibility(int width, int height) {
+        if (videoCustomMenuButton == null || pipItem == null) {
+            return;
+        }
+        boolean visible = width > height && Boolean.TRUE.equals(actionBarItemsVisibility.get(pipItem));
+        int visibility = visible ? View.VISIBLE : View.GONE;
+        if (videoCustomMenuButton.getVisibility() != visibility) {
+            videoCustomMenuButton.setVisibility(visibility);
+        }
+    }
+
     private void updateActionBarTitlePadding() {
         if (menu == null || actionBarContainer == null) {
             return;
+        }
+        if (containerView != null) {
+            updateVideoCustomMenuVisibility(containerView.getMeasuredWidth(), containerView.getMeasuredHeight());
         }
         float width = 0;
         for (int i = 0; i < menu.getChildCount(); ++i) {
@@ -11852,6 +11922,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         currentFileNames[2] = null;
         avatarsDialogId = 0;
         canEditAvatar = false;
+        quickMediaMessageId = 0;
+        quickMediaPosition = 0;
+        quickMediaTotal = 0;
         totalImagesCount = 0;
         totalImagesCountMerge = 0;
         currentEditMode = EDIT_MODE_NONE;
@@ -12301,6 +12374,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     }
                     isFirstLoading = false;
                 } else if (MediaDataController.getMediaType(currentMessageObject.messageOwner) == sharedMediaType) {
+                    loadCurrentMediaPosition();
                     MediaDataController.getInstance(currentAccount).getMediaCount(currentDialogId, topicId, sharedMediaType, classGuid, true);
                     if (mergeDialogId != 0) {
                         MediaDataController.getInstance(currentAccount).getMediaCount(mergeDialogId, topicId, sharedMediaType, classGuid, true);
@@ -12534,6 +12608,13 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 if (countView != null) {
                     countView.updateShow(true, animated);
                     countView.set(1 + switchingToIndex, imagesArr.size());
+                }
+            } else if (needSearchImageInArr && quickMediaTotal > 0
+                    && newMessageObject.getId() == quickMediaMessageId
+                    && newMessageObject.getDialogId() == currentDialogId) {
+                if (countView != null) {
+                    countView.updateShow(true, animated);
+                    countView.set(quickMediaPosition, quickMediaTotal);
                 }
             } else if (totalImagesCount + totalImagesCountMerge != 0 && !needSearchImageInArr) {
                 if (opennedFromMedia) {
@@ -14634,6 +14715,63 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     }
 
     private int aboutToSwitchTo;
+
+    private void loadCurrentMediaPosition() {
+        if (!needSearchImageInArr || opennedFromMedia || currentFiltered || mergeDialogId != 0
+                || topicId != 0 || currentMessageObject == null || currentMessageObject.scheduled
+                || currentMessageObject.getId() <= 0 || currentMessageObject.getId() == Integer.MAX_VALUE
+                || DialogObject.isEncryptedDialog(currentDialogId)
+                || currentMessageObject.getDialogId() != currentDialogId
+                || sharedMediaType != MediaDataController.MEDIA_PHOTOVIDEO) {
+            return;
+        }
+        final int guid = classGuid;
+        final int account = currentAccount;
+        final long dialogId = currentDialogId;
+        final int messageId = currentMessageObject.getId();
+        TLRPC.TL_messages_search request = new TLRPC.TL_messages_search();
+        request.peer = MessagesController.getInstance(account).getInputPeer(dialogId);
+        if (request.peer == null || request.peer instanceof TLRPC.TL_inputPeerEmpty) {
+            return;
+        }
+        request.q = "";
+        request.filter = new TLRPC.TL_inputMessagesFilterPhotoVideo();
+        // offset_id is exclusive; ask for the selected media itself, not its predecessor.
+        request.offset_id = messageId + 1;
+        request.limit = 1;
+        int requestId = ConnectionsManager.getInstance(account).sendRequest(request, (response, error) ->
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (classGuid != guid || currentAccount != account || currentDialogId != dialogId
+                            || !isVisible || !needSearchImageInArr
+                            || !(response instanceof TLRPC.messages_Messages)) {
+                        return;
+                    }
+                    TLRPC.messages_Messages result = (TLRPC.messages_Messages) response;
+                    if (result.inexact || result.messages.size() != 1
+                            || result.messages.get(0).id != messageId) {
+                        return;
+                    }
+                    boolean complete = result instanceof TLRPC.TL_messages_messages;
+                    if (!complete && (result.flags & 4) == 0) {
+                        return;
+                    }
+                    int total = complete ? result.messages.size() : result.count;
+                    int offset = complete ? 0 : result.offset_id_offset;
+                    if (total <= 0 || offset < 0 || offset >= total) {
+                        return;
+                    }
+                    quickMediaMessageId = messageId;
+                    quickMediaTotal = total;
+                    // The viewer numbers media oldest first; server search is newest first.
+                    quickMediaPosition = total - offset;
+                    if (currentMessageObject != null && currentMessageObject.getId() == messageId
+                            && countView != null) {
+                        countView.updateShow(true, true);
+                        countView.set(quickMediaPosition, quickMediaTotal);
+                    }
+                }));
+        ConnectionsManager.getInstance(account).bindRequestToGuid(requestId, guid);
+    }
 
     public void setTitle(CharSequence title) {
         actionBarContainer.setTitle(customTitle = title);

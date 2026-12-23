@@ -64,6 +64,8 @@ class FileLoader {
     static boolean isVideoPlaybackActive() { return videoActive; }
     static boolean isCurrentVideoDownload(int account, String file) { return videoActive; }
     static boolean isRetainedDownloadTarget(int account, String file) { return retained; }
+    static boolean buffering;
+    static boolean isVideoPlaybackBuffering(int account, String file) { return buffering; }
     static boolean isVideoPlaybackInitialProbe(int account, String file) { return false; }
 }
 class FileLoadOperation {
@@ -73,6 +75,7 @@ class FileLoadOperation {
     long auditSeekStartedAt, auditPrefetchRestoreAt; int auditSeekReadSerial;
     boolean cancelledByUser, isPreloadVideoOperation;
     final RapidSeekPrefetch seekPrefetch=new RapidSeekPrefetch();
+    VideoConnectionTuner connectionTuner;
     final Runnable playbackPrefetchRestore=this::restorePlaybackPrefetch;
     int limit(){return getPlaybackRequestLimit();}
     long budget(){return getPlaybackPrefetchRemainingBytes();}
@@ -90,7 +93,10 @@ class FileLoadOperation {
     long returnedStart = -1, returnedEnd = -1;
     void removePart(Object ranges, long start, long end) { returnedStart = start; returnedEnd = end; }
     ArrayList<RequestInfo> requestInfos = new ArrayList<>(), delayedRequestInfos = new ArrayList<>();
-    RequestInfo priorityRequestInfo;
+    RequestInfo priorityRequestInfo, playbackBackup;
+    Object downloadProfileOverride;
+    void cancelPlaybackBackup(){playbackBackup=null;}
+    void startPlaybackBackup(long offset, RequestInfo info, int connection, long age){throw new AssertionError("unexpected direct backup");}
     int clears, dispatches;
     FileLoadOperationStream queueStartStream;
     long queueStartOffset;
@@ -99,6 +105,7 @@ class FileLoadOperation {
     }
     boolean missing = true;
     static class RequestInfo {
+        Object directResult;
         long offset, benchmarkSentAt, playbackBytesAtSend;
         int chunkSize, requestToken, connectionType, playbackSeekSerial;
         boolean cancelled, cancelling;
@@ -249,6 +256,9 @@ public class SeekRegression {
 
 
 PREFETCH_POLICY=(ROOT/"src/main/java/org/telegram/custom/download/RapidSeekPrefetch.java").read_text(encoding="utf-8").replace("package org.telegram.custom.download;", "").replace("public final class RapidSeekPrefetch", "final class RapidSeekPrefetch",1)
+TUNER=(ROOT/"src/main/java/org/telegram/custom/download/VideoConnectionTuner.java").read_text(encoding="utf-8").replace("package org.telegram.custom.download;", "").replace("public final class VideoConnectionTuner", "final class VideoConnectionTuner",1)
+PROFILE=(ROOT/"src/main/java/org/telegram/custom/download/DownloadProfile.java").read_text(encoding="utf-8").replace("package org.telegram.custom.download;", "").replace("public enum DownloadProfile","enum DownloadProfile",1)
+PREFETCH_POLICY += "\n" + TUNER + "\n" + PROFILE
 FIXTURE=FIXTURE.replace("%PREFETCH_POLICY%",PREFETCH_POLICY)
 
 class SeekSchedulingTest(unittest.TestCase):
@@ -260,7 +270,7 @@ class SeekSchedulingTest(unittest.TestCase):
             "private void notifyStreamListeners()", "private boolean isPlaybackReadPending()", "private void updatePlaybackStreamOffset(", "private int recoverSlowPlaybackRequest(",
             "public synchronized Runnable onPlaybackSeek()", "private synchronized void onPlaybackSeekApplied(", "private void applyPlaybackSeek(", "private void reconcilePlaybackSeekRequests(", "private boolean isPlaybackSeekRequestUseful(",
             "private void schedulePlaybackPrefetchRestore()", "private void restorePlaybackPrefetch()",
-            "public boolean isPlaybackPrefetchLimited()", "private long getPlaybackPrefetchRemainingBytes()", "private int getPlaybackRequestLimit()", "private void makePlaybackRequestSlot(", "protected void removeStreamListener(", "public boolean start()"))
+            "public boolean isPlaybackPrefetchLimited()", "private long getPlaybackPipelineBytes()", "private long getPlaybackPrefetchRemainingBytes()", "private int getPlaybackRequestLimit()", "private void makePlaybackRequestSlot(", "protected void removeStreamListener(", "public boolean start()"))
         with tempfile.TemporaryDirectory(prefix="tg-seek-test-") as directory:
             folder = Path(directory)
             java_file = folder / "SeekRegression.java"

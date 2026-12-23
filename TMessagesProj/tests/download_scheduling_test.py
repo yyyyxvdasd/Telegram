@@ -40,6 +40,11 @@ public class DownloadTrafficAudit {
 """,
     "org/telegram/messenger/QueueFixtures.java": """
 package org.telegram.messenger;
+class GoujiVideoRoute {
+    static int account;
+    static String file;
+    static void playbackChanged(int a, String f) { account = a; file = f; }
+}
 class DispatchQueue {
     final java.util.ArrayList<Runnable> pending = new java.util.ArrayList<>();
     void cancelRunnable(Runnable r) { pending.remove(r); }
@@ -131,6 +136,7 @@ public class QueueRegression {
                 check(playing.active && !other.active, "last cover completion restores only current video");
                 queue.remove(cover);
                 FileLoader.clearVideoPlaybackDownload(owner);
+                check(GoujiVideoRoute.file == null, "leaving playback releases the video route even when the download is retained");
                 queue.checkLoadingOperations(true);
                 check(playing.active && !other.active && !newcomer.active, "leaving playback retains only the latest video, not unrelated downloads");
                 check(!FileLoader.isBackgroundDownloadAllowed(), "retained video blocks background HTTP after player exit");
@@ -148,6 +154,7 @@ public class QueueRegression {
                 Object nextOwner = new Object();
                 FileLoader.setVideoPlaybackDownload(nextOwner, 1, "next.mp4");
                 FileLoader.clearVideoPlaybackDownload(owner);
+                check(GoujiVideoRoute.account == 1 && "next.mp4".equals(GoujiVideoRoute.file), "stale viewer must leave the active route alone");
                 check(!FileLoader.isDownloadAllowed(0, "playing.mp4"), "closing an old viewer must not release the new player");
                 check(FileLoader.isDownloadAllowed(1, "next.mp4"), "new player owns exclusive download");
                 FileLoader.clearVideoPlaybackDownload(nextOwner);

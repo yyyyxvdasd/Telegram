@@ -272,9 +272,10 @@ public final class DownloadTrafficAudit {
         long now = SystemClock.elapsedRealtime(), elapsed = Math.max(1, now - lastSampleAt);
         long nextRx = readTraffic(0), nextTx = readTraffic(1), nextDeviceRx = readTraffic(2), nextDeviceTx = readTraffic(3);
         long appBytes = difference(nextRx, uidRx);
-        appSpeedText = appBytes < 0 ? "应用接收：系统不支持统计" : "应用接收：" + rate(appBytes, elapsed);
         long[] delta = new long[previous.length];
         for (int i = 0; i < delta.length; i++) { long value = totals.get(i); delta[i] = value - previous[i]; previous[i] = value; }
+        appSpeedText = (appBytes < 0 ? "应用接收：系统不支持统计" : "应用接收：" + rate(appBytes, elapsed))
+                + (delta[LATE] > 0 ? "\n已取消请求仍收到：" + rate(delta[LATE], elapsed) : "");
         StringBuilder accounts = new StringBuilder();
         for (int i = 0; i < previousAccountRx.length; i++) {
             long value = accountRx.get(i), bytes = value - previousAccountRx[i]; previousAccountRx[i] = value;

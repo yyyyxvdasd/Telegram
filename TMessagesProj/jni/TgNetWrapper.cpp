@@ -205,6 +205,14 @@ void updateDcSettings(JNIEnv *env, jclass c, jint instanceNum) {
     ConnectionsManager::getInstance(instanceNum).updateDcSettings(0, false, false);
 }
 
+void setVideoSocket(JNIEnv *, jclass, jint account, jint fd, jint session) {
+    ConnectionsManager::getInstance(account).setVideoSocket(fd, session);
+}
+
+jboolean isVideoSocketReady(JNIEnv *, jclass, jint account, jint session) {
+    return ConnectionsManager::getInstance(account).isVideoSocketReady(session);
+}
+
 void setIpStrategy(JNIEnv *env, jclass c, jint instanceNum, jbyte value) {
     ConnectionsManager::getInstance(instanceNum).setIpStrategy((uint8_t) value);
 }
@@ -457,6 +465,8 @@ static JNINativeMethod ConnectionsManagerMethods[] = {
         {"native_resumeNetwork", "(IZ)V", (void *) resumeNetwork},
         {"native_updateDcSettings", "(I)V", (void *) updateDcSettings},
         {"native_setIpStrategy", "(IB)V", (void *) setIpStrategy},
+        {"native_setVideoSocket", "(III)V", (void *) setVideoSocket},
+        {"native_isVideoSocketReady", "(II)Z", (void *) isVideoSocketReady},
         {"native_setNetworkAvailable", "(IZIZ)V", (void *) setNetworkAvailable},
         {"native_setPushConnectionEnabled", "(IZ)V", (void *) setPushConnectionEnabled},
         {"native_setJava", "(Z)V", (void *) setJava},

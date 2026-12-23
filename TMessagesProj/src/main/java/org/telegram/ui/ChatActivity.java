@@ -1382,6 +1382,8 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
     private final static int delete_business_link = 68;
     private final static int custom_btn = 9999;
     private final static int cancel_download = 10000;
+    private final static int mark_local_unread = 10004;
+    private boolean loadingLocalUnread;
     private final static int archive = 10001;
 
     private final static int id_chat_compose_panel = 1000;
@@ -2533,6 +2535,9 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
             actionBarSearchTags.attach();
         }
 
+        if (startLoadFromMessageId == 0 && chatMode == 0 && !isThreadChat()) {
+            startLoadFromMessageId = org.telegram.custom.LocalUnread.first(currentAccount, dialog_id);
+        }
         super.onFragmentCreate();
 
         if (chatMode == MODE_PINNED) {
@@ -3255,6 +3260,8 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
                     showDialog(AlertsCreator.createTTLAlert(getParentActivity(), currentEncryptedChat, themeDelegate).create());
                 } else if (id == custom_btn) {
                     TgUtilsKt.showCustomDialog(getParentActivity());
+                } else if (id == mark_local_unread) {
+                    markLocalUnread();
                 } else if (id == archive) {
                     TgUtilsKt.archive(ChatActivity.this, dialog_id);
                 } else if(id == cancel_download){
@@ -3860,6 +3867,10 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
             closeTopicItem.setVisibility(currentChat != null && ChatObject.canManageTopic(currentAccount, currentChat, forumTopic) && forumTopic != null && !forumTopic.closed ? View.VISIBLE : View.GONE);
         }
         if (headerItem != null) {
+            if (chatMode == 0 && currentEncryptedChat == null && !isThreadChat()
+                    && !ChatObject.isForum(currentChat)) {
+                headerItem.lazilyAddSubItem(mark_local_unread, R.drawable.msg_markunread, "标记未读");
+            }
             headerItem.lazilyAddSubItem(archive, R.drawable.msg_archive, "归档并置顶");
             headerItem.lazilyAddSubItem(custom_btn, R.drawable.msg_mini_bomb, "自定义按钮");
             headerItem.lazilyAddSubItem(cancel_download, R.drawable.msg_close, "取消下载");
@@ -5922,6 +5933,13 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
             @Override
             public void onScrolled(RecyclerView recyclerView, int dx, int dy) {
                 chatListView.invalidate();
+                if (dy > 0 && !paused && !loadingLocalUnread
+                        && recyclerView.getScrollState() != RecyclerView.SCROLL_STATE_IDLE) {
+                    int visibleId = localUnreadVisibleMessage(false);
+                    org.telegram.custom.LocalUnread.readThrough(currentAccount, dialog_id, visibleId);
+                    inlineUpdate1();
+                    updatePagedownButtonVisibility(true);
+                }
                 if (chatListThanosEffect != null) {
                     chatListThanosEffect.scroll(dx, dy);
                 }
@@ -6691,6 +6709,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
             }
         };
         pagedownButtonCounter.setReverse(true);
+        pagedownButtonCounter.setCount(displayUnreadCount(), false);
         pagedownButton.addView(pagedownButtonCounter, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 28, Gravity.TOP | Gravity.LEFT));
 
         mentiondownButtonImage = new ImageView(context);
@@ -14420,17 +14439,114 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
         return pinnedMessageIds.size() == 1 && topicStarterMessageObject != null && pinnedMessageIds.get(0) == topicStarterMessageObject.getId();
     }
 
+    private int displayUnreadCount() {
+        return newUnreadMessageCount + (isThreadChat() ? 0
+                : org.telegram.custom.LocalUnread.count(currentAccount, dialog_id));
+    }
+
+    private int localUnreadVisibleMessage(boolean first) {
+        if (chatListView == null) {
+            return 0;
+        }
+        float top = Float.MAX_VALUE;
+        int result = 0;
+        for (int i = 0; i < chatListView.getChildCount(); i++) {
+            View child = chatListView.getChildAt(i);
+            if (!(child instanceof ChatMessageCell) || child.getY() + child.getHeight() <= chatListViewPaddingTop
+                    || child.getY() >= chatListView.getHeight() - blurredViewBottomOffset) {
+                continue;
+            }
+            MessageObject message = ((ChatMessageCell) child).getMessageObject();
+            if (message == null || message.getDialogId() != dialog_id || message.getId() <= 0) {
+                continue;
+            }
+            if (first && child.getY() < top) {
+                top = child.getY();
+                result = message.getId();
+            } else if (!first) {
+                result = Math.max(result, message.getId());
+            }
+        }
+        return result;
+    }
+
+    private void markLocalUnread() {
+        if (loadingLocalUnread) {
+            return;
+        }
+        int firstId = localUnreadVisibleMessage(true);
+        if (firstId == 0) {
+            Toast.makeText(getParentActivity(), "当前没有可标记的消息", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Integer readMax = getMessagesController().dialogs_read_inbox_max.get(dialog_id);
+        int lastId = readMax == null ? 0 : readMax;
+        loadingLocalUnread = true;
+        Toast.makeText(getParentActivity(), "正在统计未读消息", Toast.LENGTH_SHORT).show();
+        loadLocalUnread(firstId, lastId, 0, new java.util.HashSet<>());
+    }
+
+    private void loadLocalUnread(int firstId, int lastId, int offsetId, java.util.Set<String> ids) {
+        if (lastId < firstId) {
+            finishLocalUnread(ids);
+            return;
+        }
+        TLRPC.TL_messages_getHistory request = new TLRPC.TL_messages_getHistory();
+        request.peer = getMessagesController().getInputPeer(dialog_id);
+        request.min_id = firstId - 1;
+        request.max_id = lastId == Integer.MAX_VALUE ? 0 : lastId + 1;
+        request.offset_id = offsetId;
+        request.limit = 100;
+        int requestId = getConnectionsManager().sendRequest(request, (response, error) ->
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (isFinished) {
+                        return;
+                    }
+                    if (!(response instanceof TLRPC.messages_Messages)) {
+                        loadingLocalUnread = false;
+                        Toast.makeText(getParentActivity(), "统计失败，请重试", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    TLRPC.messages_Messages history = (TLRPC.messages_Messages) response;
+                    int nextOffset = offsetId == 0 ? Integer.MAX_VALUE : offsetId;
+                    for (TLRPC.Message message : history.messages) {
+                        nextOffset = Math.min(nextOffset, message.id);
+                        if (message.id >= firstId && message.id <= lastId && !message.out
+                                && !(message instanceof TLRPC.TL_messageEmpty)) {
+                            ids.add(Integer.toString(message.id));
+                        }
+                    }
+                    if (history.messages.isEmpty() || nextOffset <= firstId) {
+                        finishLocalUnread(ids);
+                    } else if (nextOffset == offsetId || nextOffset == Integer.MAX_VALUE) {
+                        loadingLocalUnread = false;
+                        Toast.makeText(getParentActivity(), "统计失败，请重试", Toast.LENGTH_SHORT).show();
+                    } else {
+                        loadLocalUnread(firstId, lastId, nextOffset, ids);
+                    }
+                }));
+        getConnectionsManager().bindRequestToGuid(requestId, classGuid);
+    }
+
+    private void finishLocalUnread(java.util.Set<String> ids) {
+        loadingLocalUnread = false;
+        org.telegram.custom.LocalUnread.replace(currentAccount, dialog_id, ids);
+        inlineUpdate1();
+        updatePagedownButtonVisibility(true);
+        Toast.makeText(getParentActivity(), "已标记未读", Toast.LENGTH_SHORT).show();
+    }
+
     private void inlineUpdate1() {
-        if (prevSetUnreadCount != newUnreadMessageCount) {
-            prevSetUnreadCount = newUnreadMessageCount;
-            pagedownButtonCounter.setCount(newUnreadMessageCount, openAnimationEnded);
+        if (pagedownButtonCounter != null && prevSetUnreadCount != displayUnreadCount()) {
+            prevSetUnreadCount = displayUnreadCount();
+            pagedownButtonCounter.setCount(displayUnreadCount(), openAnimationEnded);
         }
     }
 
     private void inlineUpdate2() {
-        if (prevSetUnreadCount != newUnreadMessageCount) {
-            prevSetUnreadCount = newUnreadMessageCount;
-            pagedownButtonCounter.setCount(newUnreadMessageCount, true);
+        if (pagedownButtonCounter != null && prevSetUnreadCount != displayUnreadCount()) {
+            prevSetUnreadCount = displayUnreadCount();
+            pagedownButtonCounter.setCount(displayUnreadCount(), true);
         }
     }
 
@@ -14817,7 +14933,7 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
         if (pagedownButton == null) {
             return;
         }
-        boolean show = canShowPagedownButton && !textSelectionHelper.isInSelectionMode() && !chatActivityEnterView.isRecordingAudioVideo() && !isInsideContainer && (!searching || getMediaDataController().searchResultMessages.isEmpty());
+        boolean show = (canShowPagedownButton || (!isThreadChat() && org.telegram.custom.LocalUnread.count(currentAccount, dialog_id) > 0)) && !textSelectionHelper.isInSelectionMode() && !chatActivityEnterView.isRecordingAudioVideo() && !isInsideContainer && (!searching || getMediaDataController().searchResultMessages.isEmpty());
         if (show) {
             if (animated && (openAnimationStartTime == 0 || SystemClock.elapsedRealtime() < openAnimationStartTime + 150)) {
                 animated = false;
@@ -18740,9 +18856,10 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
                                 updatePagedownButtonVisibility(true);
                                 if (unread_to_load != 0) {
                                     if (pagedownButtonCounter != null) {
-                                        if (prevSetUnreadCount != newUnreadMessageCount) {
-                                            pagedownButtonCounter.setCount(newUnreadMessageCount = unread_to_load, openAnimationEnded);
-                                            prevSetUnreadCount = newUnreadMessageCount;
+                                        if (prevSetUnreadCount != displayUnreadCount()) {
+                                            newUnreadMessageCount = unread_to_load;
+                                            pagedownButtonCounter.setCount(displayUnreadCount(), openAnimationEnded);
+                                            prevSetUnreadCount = displayUnreadCount();
                                         }
                                     }
                                 }
@@ -19299,9 +19416,9 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
                     newUnreadMessageCount = 0;
                 }
                 if (pagedownButtonCounter != null) {
-                    if (prevSetUnreadCount != newUnreadMessageCount) {
-                        prevSetUnreadCount = newUnreadMessageCount;
-                        pagedownButtonCounter.setCount(newUnreadMessageCount, true);
+                    if (prevSetUnreadCount != displayUnreadCount()) {
+                        prevSetUnreadCount = displayUnreadCount();
+                        pagedownButtonCounter.setCount(displayUnreadCount(), true);
                     }
                 }
             }
@@ -21749,11 +21866,11 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
             }
             newUnreadMessageCount = differenceTooLong.dialog.unread_count;
             newMentionsCount = differenceTooLong.dialog.unread_mentions_count;
-            if (prevSetUnreadCount != newUnreadMessageCount) {
+            if (prevSetUnreadCount != displayUnreadCount()) {
                 if (pagedownButtonCounter != null) {
-                    pagedownButtonCounter.setCount(newUnreadMessageCount, openAnimationEnded);
+                    pagedownButtonCounter.setCount(displayUnreadCount(), openAnimationEnded);
                 }
-                prevSetUnreadCount = newUnreadMessageCount;
+                prevSetUnreadCount = displayUnreadCount();
                 updatePagedownButtonVisibility(true);
             }
             if (newMentionsCount != differenceTooLong.dialog.unread_mentions_count) {
@@ -22209,9 +22326,9 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
             }
             if (newUnreadMessageCount != 0 && pagedownButtonCounter != null) {
                 pagedownButtonCounter.setVisibility(View.VISIBLE);
-                if (prevSetUnreadCount != newUnreadMessageCount) {
-                    prevSetUnreadCount = newUnreadMessageCount;
-                    pagedownButtonCounter.setCount(newUnreadMessageCount, true);
+                if (prevSetUnreadCount != displayUnreadCount()) {
+                    prevSetUnreadCount = displayUnreadCount();
+                    pagedownButtonCounter.setCount(displayUnreadCount(), true);
                 }
             }
             if (newMentionsCount != 0 && mentiondownButtonCounter != null) {
@@ -22621,9 +22738,9 @@ public class ChatActivity extends BaseFragment implements NotificationCenter.Not
                         }
                     } else {
                         if (newUnreadMessageCount != 0 && pagedownButtonCounter != null) {
-                            if (prevSetUnreadCount != newUnreadMessageCount) {
-                                prevSetUnreadCount = newUnreadMessageCount;
-                                pagedownButtonCounter.setCount(newUnreadMessageCount, true);
+                            if (prevSetUnreadCount != displayUnreadCount()) {
+                                prevSetUnreadCount = displayUnreadCount();
+                                pagedownButtonCounter.setCount(displayUnreadCount(), true);
                             }
                         }
                         canShowPagedownButton = true;

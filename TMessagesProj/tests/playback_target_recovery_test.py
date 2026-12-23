@@ -45,7 +45,7 @@ public class PlaybackTargetRecoveryRegression {
         waiting.requestingReference=false;waiting.reuploadingCdn=true;read(waiting,stream,target);check(!req.cancelled,"CDN reupload waits must not be restarted");
         waiting.reuploadingCdn=false;FileLoader.allowed=false;read(waiting,stream,target);check(!req.cancelled,"a disallowed download must not send a recovery request");
         FileLoader.allowed=true;waiting.cancelledByUser=true;read(waiting,stream,target);check(!req.cancelled,"cancelled operations cannot be revived");waiting.cancelledByUser=false;
-        req.response=new Object();read(waiting,stream,target);check(!req.cancelled,"a received response pending processing must not be restarted");req.response=null;
+        req.response=new FileLoadOperation.Response();read(waiting,stream,target);check(!req.cancelled,"a received response pending processing must not be restarted");req.response=null;
         waiting.requestInfos.clear();waiting.delayedRequestInfos.add(req);read(waiting,stream,target);
         check(waiting.delayedRequestInfos.contains(req)&&!req.cancelled,"already received delayed/CDN responses must be preserved");
         waiting.delayedRequestInfos.clear();waiting.requestInfos.add(req);read(waiting,stream,target);
@@ -65,7 +65,7 @@ def native_range_fixture():
     profile=(ROOT/'src/main/java/org/telegram/custom/download/DownloadProfile.java').read_text(encoding='utf-8').replace('package org.telegram.custom.download;', '').replace('public enum DownloadProfile','enum DownloadProfile',1)
     template=r'''
 import java.util.*;
-class FileLoader {static boolean isCurrentVideoDownload(int a,String f){return true;}static boolean isDownloadAllowed(int a,String f){return true;}}
+class FileLoader {static boolean isVideoPlaybackBuffering(int a,String f){return false;}static boolean isCurrentVideoDownload(int a,String f){return true;}static boolean isDownloadAllowed(int a,String f){return true;}}
 class DownloadTrafficAudit {static void onRequestsCleared(int n){}static void anomaly(String c,int a,String f,String d){}}
 class ConnectionsManager {static final int ConnectionTypeDownload=2,ConnectionTypeDownload2=65538;static ConnectionsManager getInstance(int a){return new ConnectionsManager();}void cancelRequest(int t,boolean b){}}
 class BuildVars {static final boolean LOGS_ENABLED=false;}
@@ -78,8 +78,10 @@ class FileLoadOperation {
     String fileName="video.mov";
     ArrayList<Range> notRequestedBytesRanges=new ArrayList<>();ArrayList<RequestInfo> requestInfos=new ArrayList<>();RequestInfo priorityRequestInfo;
     static class Range {long start,end;Range(long s,long e){start=s;end=e;}}
-    static class RequestInfo {long offset,benchmarkSentAt=100,playbackBytesAtSend=0;int chunkSize,requestToken=1,connectionType=2;boolean cancelled,cancelling;Object response,responseWeb,responseCdn;RequestInfo(long o,int c){offset=o;chunkSize=c;}}
+    static class RequestInfo {long offset,benchmarkSentAt=100,playbackBytesAtSend=0;int chunkSize,requestToken=1,connectionType=2;boolean cancelled,cancelling;Object response,responseWeb,responseCdn,directResult;RequestInfo(long o,int c){offset=o;chunkSize=c;}}
     String getFileName(){return fileName;}String getDownloadAuditState(){return "fixture";}String getRequestTimingAudit(RequestInfo info,long now){return "timing=fixture";}
+    boolean isPlaybackPrefetchLimited(){return false;}
+    void startPlaybackBackup(long o,RequestInfo i,int c,long age){throw new AssertionError("unexpected direct backup");}
     %RECOVERY%
     int recover(RequestInfo info){return recoverSlowPlaybackRequest(playbackStreamOffset,info);}
     %REMOVE%
@@ -119,7 +121,117 @@ public class PlaybackTargetRangeRegression {
 '''
     return template.replace('%RECOVERY%',method(op,'private int recoverSlowPlaybackRequest(')).replace('%REMOVE%',method(op,'private void removePart(')).replace('%ADD%',add).replace('%CHUNK%',method(op,'private int getPlaybackRequestChunkSize(')).replace('%SELECTION%',selection).replace('%PROFILE%',profile)
 
+
+def backup_fixture():
+    method=runpy.run_path(str(ROOT/'tests/seek_scheduling_test.py'))['method']
+    op=(ROOT/'src/main/java/org/telegram/messenger/FileLoadOperation.java').read_text(encoding='utf-8')
+    methods='\n'.join(method(op,s) for s in (
+        'protected static class RequestInfo', 'public static class Range', 'private int recoverSlowPlaybackRequest(',
+        'private void startPlaybackBackup(', 'private static int directPayloadSize(', 'private void cancelPlaybackBackup(',
+        'private void deliverOriginal(', 'private int getPlaybackRequestLimit(', 'private int getPlaybackDispatchLimit(',
+        'private boolean hasUnrequestedPlaybackTarget('))
+    return r'''
+import java.util.*;
+class TLObject {}
+class NativeByteBuffer { int size; NativeByteBuffer(int n){size=n;} int limit(){return size;} }
+class TLRPC {
+    static class TL_upload_getFile extends TLObject {Object location;long offset;int limit;boolean cdn_supported;}
+    static class TL_upload_file extends TLObject {NativeByteBuffer bytes;TL_upload_file(int n){bytes=new NativeByteBuffer(n);}}
+    static class TL_upload_webFile {}
+    static class TL_upload_cdnFile {}
+    static class TL_error {}
+}
+interface RequestDelegate {void run(TLObject response,TLRPC.TL_error error);}
+class RequestTiming {RequestTiming(long now){}}
+class Utilities {
+    static final Utilities stageQueue=new Utilities();
+    Runnable task;long delay;
+    void postRunnable(Runnable job,long ms){task=job;delay=ms;}
+}
+class ConnectionsManager {
+    static final int ConnectionTypeDownload=2,ConnectionTypeDownload2=65538,RequestFlagListenAfterCancel=4,RequestFlagForceDownload=8;
+    static ConnectionsManager instance=new ConnectionsManager();
+    static ConnectionsManager getInstance(int a){return instance;}
+    int cancelled,sent,expectedConnection=65538;RequestDelegate backup;
+    void cancelRequest(int token,boolean notify){cancelled=token;}
+    int sendRequestSync(TLRPC.TL_upload_getFile req,RequestDelegate cb,Object ack,Object socket,int flags,int dc,int conn,boolean immediate,RequestTiming timing){
+        if(conn!=expectedConnection||req.offset!=131072||req.limit!=131072||!immediate)throw new AssertionError("wrong alternate request");
+        backup=cb;sent++;return 42;
+    }
+}
+class FileLoader {
+    static boolean buffering=true;
+    static boolean isCurrentVideoDownload(int a,String s){return true;}
+    static boolean isVideoPlaybackBuffering(int a,String s){return buffering;}
+    static boolean isVideoPlaybackInitialProbe(int a,String s){return false;}
+    static boolean isDownloadAllowed(int a,String s){return true;}
+    static boolean isFileDeletionPending(int a,String s){return false;}
+}
+class DownloadTrafficAudit {
+    static void event(Object...args){}static void onRequestSent(Object...args){}static void onFileBytes(Object...args){}
+    static void onRequestsCleared(int n){}static void anomaly(Object...args){}
+}
+public class PlaybackBackupRegression {
+    static final long PLAYBACK_BACKUP_DELAY_MS=1500;
+    int currentAccount,datacenterId,state=1,stateDownloading=1,playbackSeekSerial,confirmedPlaybackSeekSerial,currentMaxDownloadRequests=24;
+    long playbackRetriedOffset=-1,downloadedBytes=524288,playbackStreamOffset=131072,playbackUrgentOffset=131072,totalBytesCount=400000;
+    boolean started=true,cancelledByUser,paused,requestingReference,reuploadingCdn,isForceRequest,isPreloadVideoOperation;
+    Object playbackStream=new Object(),notLoadedBytesRanges=new Object(),location=new Object();
+    ArrayList<Range> notRequestedBytesRanges=new ArrayList<>();
+    ArrayList<RequestInfo> requestInfos=new ArrayList<>(),delayedRequestInfos=new ArrayList<>();
+    RequestInfo priorityRequestInfo,playbackBackup,original=new RequestInfo();
+    boolean isPlaybackReadPending(){return false;}boolean isPlaybackPrefetchLimited(){return false;}
+    long getDownloadedLengthFromOffsetInternal(Object ranges,long offset,long length){return 0;}
+    void removePart(Object ranges,long start,long end){throw new AssertionError("must not reopen an active range");}
+    String getFileName(){return "video.mp4";}String getDownloadAuditState(){return "";}String getRequestTimingAudit(RequestInfo i,long now){return "";}
+    %METHODS%
+    int writes;
+    PlaybackBackupRegression(){
+        ConnectionsManager.instance=new ConnectionsManager();
+        original.offset=131072;original.chunkSize=131072;original.requestToken=11;original.connectionType=2;original.benchmarkSentAt=100;
+        original.directResult=(r,e)->writes++;requestInfos.add(original);
+    }
+    void recover(){recoverSlowPlaybackRequest(playbackUrgentOffset,original);}
+    static void check(boolean ok,String msg){if(!ok)throw new AssertionError(msg);}
+    public static void main(String[] args){
+        var op=new PlaybackBackupRegression();var cm=ConnectionsManager.instance;
+        android.os.SystemClock.now=1100;op.recover();
+        check(cm.sent==0&&Utilities.stageQueue.delay==500,"wait until the actual deadline");
+        android.os.SystemClock.now=1600;Utilities.stageQueue.task.run();op.recover();
+        check(cm.sent==1&&cm.cancelled==0&&op.requestInfos.size()==1,"one alternate, still one reserved range");
+        var data=new TLRPC.TL_upload_file(131072);
+        cm.backup.run(data,null);op.deliverOriginal(op.original,data,null);
+        check(op.writes==1&&cm.cancelled==11&&op.original.connectionType==65538,"late primary must not double-count");
+        op=new PlaybackBackupRegression();cm=ConnectionsManager.instance;op.recover();
+        op.deliverOriginal(op.original,data,null);cm.backup.run(data,null);
+        check(op.writes==1&&cm.cancelled==42,"primary win cancels only its backup");
+        op=new PlaybackBackupRegression();cm=ConnectionsManager.instance;op.recover();
+        cm.backup.run(null,new TLRPC.TL_error());op.recover();
+        check(cm.sent==1&&op.writes==0&&cm.cancelled==0,"failed backup cannot invalidate primary or loop");
+        op.deliverOriginal(op.original,data,null);check(op.writes==1,"primary can still succeed");
+        op=new PlaybackBackupRegression();cm=ConnectionsManager.instance;op.recover();
+        cm.backup.run(new TLRPC.TL_upload_file(10),null);check(op.writes==0&&cm.cancelled==0,"short backup cannot truncate the file");
+        op=new PlaybackBackupRegression();cm=ConnectionsManager.instance;op.recover();op.cancelPlaybackBackup();cm.backup.run(data,null);
+        check(op.writes==0&&cm.cancelled==42,"cancelled backup cannot write after seek or release");
+        op=new PlaybackBackupRegression();cm=ConnectionsManager.instance;
+        op.original.connectionType=2|(7<<16);cm.expectedConnection=2|(6<<16);op.recover();
+        check(cm.sent==1,"eighth connection can retry on its paired connection");
+        cm.backup.run(data,null);op.deliverOriginal(op.original,data,null);
+        check(op.writes==1&&op.original.connectionType==cm.expectedConnection,"only the winning connection gets credit");
+        op=new PlaybackBackupRegression();cm=ConnectionsManager.instance;FileLoader.buffering=false;op.recover();
+        check(cm.sent==0&&op.getPlaybackRequestLimit()==24,"ready playback keeps full throughput without duplicates");
+        FileLoader.buffering=true;
+        for(int i=0;i<8;i++)op.requestInfos.add(new RequestInfo());
+        check(op.getPlaybackDispatchLimit(op.hasUnrequestedPlaybackTarget())==4,"no duplicate admission while already requested");
+        op.requestInfos.remove(op.original);op.notRequestedBytesRanges.add(new Range(131072,262144));
+        check(op.getPlaybackDispatchLimit(op.hasUnrequestedPlaybackTarget())==9,"retained bulk window must admit the missing target");
+    }
+}
+'''.replace('%METHODS%',methods)
+
 class PlaybackTargetRecoveryTest(unittest.TestCase):
+    def test_direct_playback_backup_writes_exactly_once(self):
+        self.run_fixture("PlaybackBackupRegression",backup_fixture(),False)
     def test_native_range_selection_reissues_current_target_before_prefetch(self):
         self.run_fixture("PlaybackTargetRangeRegression",native_range_fixture(),False)
     def test_missing_target_recovery_does_not_disturb_other_requests(self):

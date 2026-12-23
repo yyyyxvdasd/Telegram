@@ -2783,7 +2783,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                             mentionCount = 0;
                             reactionMentionCount = 0;
                         } else {
-                            unreadCount = dialog.unread_count;
+                            unreadCount = dialog.unread_count + org.telegram.custom.LocalUnread.count(currentAccount, dialog.id);
                             mentionCount = dialog.unread_mentions_count;
                             reactionMentionCount = dialog.unread_reactions_count;
                         }
@@ -2925,7 +2925,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                             newCount = MessagesStorage.getInstance(currentAccount).getArchiveUnreadCount();
                             newMentionCount = 0;
                         } else if (dialog != null) {
-                            newCount = dialog.unread_count;
+                            newCount = dialog.unread_count + org.telegram.custom.LocalUnread.count(currentAccount, dialog.id);
                             newMentionCount = dialog.unread_mentions_count;
                             newReactionCout = dialog.unread_reactions_count;
                         } else {
